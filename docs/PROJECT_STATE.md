@@ -5,7 +5,7 @@
 ## 1. 当前版本与 Git 状态
 - 当前阶段：`v0.0`（项目立项与架构规范初始化）
 - 分支：`main`（以 `git log -1 --oneline` 实时输出为准）
-- 项目路径：`/Users/dream/.gemini/antigravity/scratch/alloy`
+- 项目路径：`/Users/dream/Projects/alloy`
 
 ## 2. 已完成
 - 完成本机环境与工具链实测（Python 3.15.2、Node v24.14.0、Git 2.54.0、`codex-cli 0.171.0`、Ollama 0.40.16、SQLite 3.54.0；确认无 `agy` CLI）。

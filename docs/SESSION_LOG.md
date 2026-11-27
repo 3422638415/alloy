@@ -3,7 +3,7 @@
 ## 2026-11-27 — 项目初始化（v0.0）
 - **任务目标**：正式立项「跨模型 Agent 编排、盲评与省 Token 调度中枢」，定名 **Alloy**，建立项目骨架、架构契约与双模型起步提示词。
 - **实际修改**：
-  - 创建项目目录 `/Users/dream/.gemini/antigravity/scratch/alloy`
+  - 创建项目目录 `/Users/dream/Projects/alloy`（原初始化于 `.gemini/antigravity/scratch/alloy`，已迁移至常规项目目录）
   - 编写 `README.md`、`AGENTS.md`、`.gitignore`
   - 编写 `docs/ARCHITECTURE.md`、`docs/PROJECT_STATE.md`、`docs/SESSION_LOG.md`、`docs/PROMPTS_V0.1.md`
   - 初始化 Git 仓库并完成首次提交
