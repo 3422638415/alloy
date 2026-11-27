@@ -85,3 +85,18 @@ OK
     3. 盲评竞技场在揭晓前 DOM 与接口均未出现任何真实模型名或 `handoff_pack` 字样；双槽一键回收验收、Unified Diff 文件折叠、盲选胜者后揭晓真实模型、导出 `.patch` 与安全清理临时 Worktree 闭环顺畅；
     4. 效能账本原生 SVG 图表与按任务类别筛选响应正常，全程浏览器控制台错误数为 `0`。
 - **遗留问题 / 下一步**：待 `feat/runners` 分支完成 `codex_cli` 与 `ollama_http` 自动派发适配器后，与 `feat/core-engine`、`feat/ui-studio` 合并联调自动执行模式。
+
+## 2026-11-27 — v0.1 三分支合并与健康探测整理（main）
+
+- 依次快进合并 `feat/core-engine` 和 `feat/runners`，再通过 `f31e9fe` 合并 `feat/ui-studio`。CLI 保留 `health` 与 `serve`，逐字节核对了两分支新增的原始会话记录。
+- `default_probe_runners()` 直接复用 Runner 注册表探测，按 HTTP 服务配置补充人工交接目录。集成测试覆盖 Ollama 在线、离线以及强制刷新，确认健康接口仍返回三类 Runner 的状态。
+- 确认三分支提交均可由 `main` 到达后，以 `git worktree remove` 移除了 Runner 临时 Worktree，`git worktree list` 仅列出主工作区。
+- 在主工作区运行 `python3 -m unittest discover -s tests -v`，结果如下。
+
+```text
+Ran 44 tests in 8.327s
+
+OK
+```
+
+- `python3 alloy_cli.py health` 实测识别到 `codex-cli 0.171.0-alpha.13.2`、`qwen3.5:9b` 与 `bge-m3:latest`。真实 `GET /api/health` 返回 200，自动 Runner 字段与 CLI 一致，人工交接字段完整。

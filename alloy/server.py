@@ -12,29 +12,22 @@ import os
 from pathlib import Path
 import re
 import shlex
-import shutil
 import signal
 import sqlite3
 import threading
 import time
 from typing import Any, Callable
-from urllib.error import URLError
 from urllib.parse import parse_qs, unquote, urlparse
-import urllib.request
 
 from . import runners as runners_pkg
 from .arena import Arena, SLOTS
 from .models import Section, SliceRequest
-from .process import git, repo_root, run
+from .process import git, repo_root
 from .slicer import DEFINITIONS, first_line, load_sources, build_slice
 from .storage import DATA_DIR, Storage
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 WEB_DIR = PROJECT_ROOT / "web"
-CODEX_APP_BIN = Path(
-    "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"
-)
-OLLAMA_BASE_URL = "http://127.0.0.1:11434"
 MAX_BODY_BYTES = 1024 * 1024  # 1 MiB 请求体上限
 HEALTH_CACHE_TTL = 10.0
 
@@ -87,114 +80,17 @@ def validate_loopback_host(host: str) -> str:
     return str(addr)
 
 
-def _find_codex_executable() -> Path | None:
-    which_hit = shutil.which("codex")
-    if which_hit:
-        candidate = Path(which_hit)
-        if candidate.is_file() and os.access(candidate, os.X_OK):
-            return candidate
-    if CODEX_APP_BIN.is_file() and os.access(CODEX_APP_BIN, os.X_OK):
-        return CODEX_APP_BIN
-    return None
-
-
-def _probe_codex_cli() -> dict[str, Any]:
-    exe = _find_codex_executable()
-    if exe is None:
-        return {
-            "available": False,
-            "executable": None,
-            "version": None,
-            "models": ["gpt-6.2-sol", "gpt-6.2-astra"],
-            "detail": "未检测到可执行 codex CLI",
-        }
-    version = None
-    try:
-        out = run([str(exe), "--version"], PROJECT_ROOT, timeout=2.5, limit=4096)
-        if out.code == 0 and not out.timed_out:
-            version = out.data.decode(errors="replace").strip().splitlines()[0]
-    except (OSError, ValueError):
-        version = None
-    return {
-        "available": True,
-        "executable": str(exe),
-        "version": version or "已就绪",
-        "models": ["gpt-6.2-sol", "gpt-6.2-astra"],
-        "detail": version or "可执行文件已就绪",
-    }
-
-
-def _probe_ollama_http(base_url: str = OLLAMA_BASE_URL) -> dict[str, Any]:
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    req = urllib.request.Request(f"{base_url.rstrip('/')}/api/tags", method="GET")
-    try:
-        with opener.open(req, timeout=1.5) as resp:
-            raw = resp.read(256 * 1024)
-        payload = json.loads(raw.decode("utf-8", errors="replace"))
-        raw_models = payload.get("models") if isinstance(payload, dict) else []
-        names: list[str] = []
-        details: list[dict[str, Any]] = []
-        if isinstance(raw_models, list):
-            for item in raw_models:
-                if not isinstance(item, dict) or not item.get("name"):
-                    continue
-                name = str(item["name"])
-                names.append(name)
-                info = item.get("details") if isinstance(item.get("details"), dict) else {}
-                details.append({
-                    "name": name,
-                    "parameter_size": info.get("parameter_size"),
-                    "quantization_level": info.get("quantization_level"),
-                    "runner": info.get("runner"),
-                    "capabilities": item.get("capabilities") or [],
-                })
-        return {
-            "available": True,
-            "endpoint": base_url,
-            "models": names,
-            "model_details": details,
-            "has_qwen": any(n.startswith("qwen3.5") for n in names),
-            "has_bge": any(n.startswith("bge-m3") for n in names),
-            "detail": f"在线（{len(names)} 个本地模型）",
-        }
-    except (URLError, TimeoutError, OSError, ValueError) as exc:
-        return {
-            "available": False,
-            "endpoint": base_url,
-            "models": [],
-            "model_details": [],
-            "has_qwen": False,
-            "has_bge": False,
-            "detail": f"未连接（{type(exc).__name__}）",
-        }
-
-
 def default_probe_runners(data_dir: Path) -> dict[str, Any]:
-    """探测本机三类 Runner 状态；若后续分支实现了 runners.probe_local_runners 则优先兼容复用。"""
-    ext_probe = getattr(runners_pkg, "probe_local_runners", None)
-    handoff_info = {
-        "available": True,
-        "mode": "zero_key_worktree",
-        "handoff_dir": str((data_dir / "handoffs").resolve()),
-        "models": ["Gemini 4 Carbon"],
-        "detail": "零 Key 桌面交接就绪",
-    }
-    if callable(ext_probe):
-        try:
-            probed = ext_probe()
-            if isinstance(probed, dict):
-                merged = {
-                    "codex_cli": probed.get("codex_cli") or _probe_codex_cli(),
-                    "ollama_http": probed.get("ollama_http") or _probe_ollama_http(),
-                    "handoff_pack": probed.get("handoff_pack") or handoff_info,
-                }
-                return merged
-        except Exception:
-            pass
+    """复用自动 Runner 探测，并补充当前服务的交接目录。"""
     return {
-        "codex_cli": _probe_codex_cli(),
-        "ollama_http": _probe_ollama_http(),
-        "handoff_pack": handoff_info,
+        **runners_pkg.probe_local_runners(),
+        "handoff_pack": {
+            "available": True,
+            "mode": "zero_key_worktree",
+            "handoff_dir": str((data_dir / "handoffs").resolve()),
+            "models": ["Gemini 4 Carbon"],
+            "detail": "零 Key 桌面交接就绪",
+        },
     }
 
 

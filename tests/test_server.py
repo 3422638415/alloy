@@ -6,36 +6,13 @@ import subprocess
 import sys
 import threading
 import time
+from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.parse import quote
 import urllib.request
 
 from alloy.server import WEB_DIR, create_server, validate_loopback_host
 from support import CLI, RepositoryTest
-
-
-def _mock_probe(data_dir: Path) -> dict:
-    return {
-        "codex_cli": {
-            "available": True,
-            "executable": "/mock/codex",
-            "version": "codex-cli 0.171.0",
-            "models": ["gpt-6.2-sol", "gpt-6.2-astra"],
-        },
-        "ollama_http": {
-            "available": True,
-            "endpoint": "http://127.0.0.1:11434",
-            "models": ["qwen3.5:9b", "bge-m3:latest"],
-            "has_qwen": True,
-            "has_bge": True,
-        },
-        "handoff_pack": {
-            "available": True,
-            "mode": "zero_key_worktree",
-            "handoff_dir": str(data_dir / "handoffs"),
-            "models": ["Gemini 4 Carbon"],
-        },
-    }
 
 
 class ServerIntegrationTests(RepositoryTest):
@@ -60,7 +37,6 @@ class ServerIntegrationTests(RepositoryTest):
             port=0,
             data_dir=self.data,
             web_dir=WEB_DIR,
-            health_probe=_mock_probe,
         )
         host, port = self.httpd.server_address[:2]
         self.base_url = f"http://{host}:{port}"
@@ -111,13 +87,44 @@ class ServerIntegrationTests(RepositoryTest):
         self.assertIn("安全限制", out)
 
     def test_health_static_offline_purity_and_traversal_defense(self):
-        status, health, _ = self.request("GET", "/api/health")
-        self.assertEqual(status, 200)
-        self.assertEqual(health["status"], "ok")
-        self.assertEqual(health["host"], "127.0.0.1")
-        self.assertTrue(health["runners"]["codex_cli"]["available"])
-        self.assertIn("qwen3.5:9b", health["runners"]["ollama_http"]["models"])
-        self.assertTrue(health["runners"]["handoff_pack"]["available"])
+        codex = {
+            "available": True, "executable": "/mock/codex", "version": "codex-cli 0.171.0",
+            "models": ["gpt-6.2-sol", "gpt-6.2-astra"], "detail": "codex-cli 0.171.0",
+        }
+        ollama = {
+            "available": True, "endpoint": "http://127.0.0.1:11434",
+            "models": ["qwen3.5:9b", "bge-m3:latest"], "model_details": [],
+            "has_qwen": True, "has_bge": True, "detail": "在线（2 个本地模型）",
+        }
+        handoff = {
+            "available": True, "mode": "zero_key_worktree",
+            "handoff_dir": str((self.data / "handoffs").resolve()),
+            "models": ["Gemini 4 Carbon"], "detail": "零 Key 桌面交接就绪",
+        }
+        with patch("alloy.runners.probe_local_runners", return_value={
+            "codex_cli": codex, "ollama_http": ollama,
+        }) as probe:
+            status, health, _ = self.request("GET", "/api/health")
+            self.assertEqual(status, 200)
+            self.assertEqual(health["status"], "ok")
+            self.assertEqual(health["host"], "127.0.0.1")
+            self.assertEqual(health["runners"], {
+                "codex_cli": codex, "ollama_http": ollama, "handoff_pack": handoff,
+            })
+            probe.assert_called_once_with()
+
+            offline = {
+                **ollama, "available": False, "models": [], "has_qwen": False,
+                "has_bge": False, "detail": "未连接到本机 Ollama，请确认服务已启动",
+            }
+            probe.return_value = {"codex_cli": codex, "ollama_http": offline}
+            probe.reset_mock()
+            status, health, _ = self.request("GET", "/api/health?refresh=1")
+            self.assertEqual(status, 200)
+            self.assertEqual(health["runners"], {
+                "codex_cli": codex, "ollama_http": offline, "handoff_pack": handoff,
+            })
+            probe.assert_called_once_with()
 
         for asset, expected_mime in (
             ("/", "text/html"),

@@ -17,6 +17,7 @@
 - `feat/core-engine` 在临时仓库通过 20 项测试及完整 CLI 流程。胜者补丁已在独立副本实际应用，主仓草稿保留。命令与样本输出见 [架构契约](ARCHITECTURE.md#cli-复现) 和 [会话日志](SESSION_LOG.md)。核心测试使用 Python 3.15.2，其 SQLite 模块链接 3.54.1，本机 SQLite 命令行版本为 3.54.0。
 - `feat/runners` 通过 38 项测试，包含 Codex 非交互执行与审阅、Ollama 流式与非流式建议、统一换算用量、异常降级及注册表。临时组合 UI 代码后通过 44 项测试，真实 `GET /api/health` 返回 200。
 - `feat/ui-studio` 的全量 26 项自动化测试（`python3 -m unittest discover -s tests -v`，含 `tests/test_server.py` 6 项服务端端到端集成测试）全部通过，并在真实浏览器完成三大视图联调验收（控制台 0 报错）。
+- `main` 合并验收通过全部 44 项测试。实测 `health` 及 `GET /api/health` 识别到 Codex 与两个 Ollama 模型，HTTP 保留人工交接状态及数据目录。已通过普通 `git worktree remove` 移除 Runner 临时 Worktree。
 
 ## 3. v0.1 进度
 - [x] 核心后端引擎（`alloy/models.py`、`storage.py`、`slicer.py`、`worktree.py`、`alloy_cli.py`）与单元测试（已在 `feat/core-engine` 验收）
