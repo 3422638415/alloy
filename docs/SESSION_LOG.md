@@ -61,3 +61,27 @@ codex_cli.version=codex-cli 0.171.0-alpha.13.2
 ollama_http.available=true
 ollama_http.models=["qwen3.5:9b", "bge-m3:latest"]
 ```
+
+## 2026-11-27 — v0.1 本地 HTTP API 与高质感 Web 控制台（feat/ui-studio）
+
+- **任务目标**：基于 `feat/core-engine` 新建 `feat/ui-studio` 分支，使用纯 Python 标准库与零外部依赖原生 ES6/CSS/SVG 构建 `127.0.0.1:8788` 本地 HTTP API、CLI `serve` 入口与高质感 Web 控制台，并完成自动化测试与真实浏览器端到端验收。
+- **实际修改**：
+  - 新增 `alloy/server.py`：实现 `ThreadingHTTPServer` 本地服务，强制校验回环地址（拒绝 `0.0.0.0` 及非回环地址），实现 `/api/health`（自动探测本机 `codex_cli`、`ollama_http` 已装模型 `qwen3.5:9b` / `bge-m3:latest` 与 `handoff_pack` 状态，并兼容后续 `probe_local_runners()`）、`/api/repo/inspect`、`/api/slice`、`/api/slices`、`/api/arena/runs*`（含 `collect`、`decide`、`cleanup`、`patch` 下载）及 `/api/ledger/summary`（支持按类别筛选与加权模型汇总），完善 HTTP/1.1 未读正文安全排空与 `SIGINT`/`SIGTERM` 优雅关闭。
+  - 修改 `alloy_cli.py`：新增 `serve [--host 127.0.0.1] [--port 8788]` 启动子命令。
+  - 新增 `web/` 前端静态资源（`web/index.html`、`web/styles.css`、`web/app.js`、`web/modules/highlight.js`、`web/modules/diff.js`、`web/modules/charts.js`）：实现暗色精密工业风格三视图工作台、Python 语法高亮、双栏带行号可按文件折叠红绿 Unified Diff、盲评加密遮罩到揭晓仪式状态切换、以及原生 SVG 双图表账本。
+  - 新增 `tests/test_server.py`：补充回环绑定安全拦截、离线静态资源纯净度与目录穿越防御、异常 JSON 契约、切片落库、盲评全链路脱敏与揭晓补丁校验、以及 `alloy_cli.py serve` 信号优雅退出共 6 项集成测试。
+- **实测验证结果**：
+  - 全量单元测试与集成测试 `python3 -m unittest discover -s tests -v`：
+
+```text
+Ran 26 tests in 7.492s
+
+OK
+```
+
+  - 真实浏览器端到端联调（访问 `http://127.0.0.1:8788`）：
+    1. 顶栏实时识别 `codex-cli 0.171.0-alpha.13.2`、`ollama_http`（`qwen3.5:9b · bge-m3:latest`）与 `handoff_pack` 就绪；
+    2. 切片视图对本仓 `alloy/arena.py:Arena.decide` 实测从全仓 `29,642 Tokens` 压缩至 `726 Tokens`（节省 `97.6%`），依赖芯片、Python 语法高亮与一键复制交接 Prompt 正常；
+    3. 盲评竞技场在揭晓前 DOM 与接口均未出现任何真实模型名或 `handoff_pack` 字样；双槽一键回收验收、Unified Diff 文件折叠、盲选胜者后揭晓真实模型、导出 `.patch` 与安全清理临时 Worktree 闭环顺畅；
+    4. 效能账本原生 SVG 图表与按任务类别筛选响应正常，全程浏览器控制台错误数为 `0`。
+- **遗留问题 / 下一步**：待 `feat/runners` 分支完成 `codex_cli` 与 `ollama_http` 自动派发适配器后，与 `feat/core-engine`、`feat/ui-studio` 合并联调自动执行模式。

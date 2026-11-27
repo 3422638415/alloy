@@ -10,6 +10,7 @@ from pathlib import Path
 from alloy import runners
 from alloy.arena import Arena, SLOTS
 from alloy.models import SliceRequest
+from alloy.server import serve_forever
 from alloy.slicer import build_slice
 from alloy.storage import DATA_DIR, Storage
 
@@ -67,6 +68,9 @@ def arguments():
     cleanup.add_argument("run_id", help="轮次标识")
     groups.add_parser("ledger", help="查询效能账本").add_subparsers(
         dest="action", required=True).add_parser("summary", help="按模型与任务类别汇总")
+    serve = groups.add_parser("serve", help="启动本地 127.0.0.1 HTTP API 与 Web 控制台")
+    serve.add_argument("--host", default="127.0.0.1", help="监听回环地址（默认 127.0.0.1，禁止 0.0.0.0）")
+    serve.add_argument("--port", type=int, default=8788, help="监听端口（默认 8788）")
     return parser
 
 
@@ -99,6 +103,8 @@ def main(argv=None):
         print(json.dumps(runners.probe_local_runners(), ensure_ascii=False, indent=2))
         return 0
     try:
+        if args.command == "serve":
+            return serve_forever(host=args.host, port=args.port, data_dir=args.data_dir)
         with Storage(args.data_dir / "alloy.db") as db:
             print(json.dumps(dispatch(args, db), ensure_ascii=False, indent=2))
     except (ValueError, OSError, sqlite3.Error) as exc:

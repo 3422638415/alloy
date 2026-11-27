@@ -1,0 +1,321 @@
+import json
+from pathlib import Path
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+from urllib.error import HTTPError
+from urllib.parse import quote
+import urllib.request
+
+from alloy.server import WEB_DIR, create_server, validate_loopback_host
+from support import CLI, RepositoryTest
+
+
+def _mock_probe(data_dir: Path) -> dict:
+    return {
+        "codex_cli": {
+            "available": True,
+            "executable": "/mock/codex",
+            "version": "codex-cli 0.171.0",
+            "models": ["gpt-6.2-sol", "gpt-6.2-astra"],
+        },
+        "ollama_http": {
+            "available": True,
+            "endpoint": "http://127.0.0.1:11434",
+            "models": ["qwen3.5:9b", "bge-m3:latest"],
+            "has_qwen": True,
+            "has_bge": True,
+        },
+        "handoff_pack": {
+            "available": True,
+            "mode": "zero_key_worktree",
+            "handoff_dir": str(data_dir / "handoffs"),
+            "models": ["Gemini 4 Carbon"],
+        },
+    }
+
+
+class ServerIntegrationTests(RepositoryTest):
+    def setUp(self):
+        super().setUp()
+        self.write(
+            "calc.py",
+            'def add(a: int, b: int) -> int:\n    """加法函数"""\n    return a - b\n',
+        )
+        self.write(
+            "caller.py",
+            "from calc import add\n\ndef compute() -> int:\n    return add(2, 3)\n",
+        )
+        self.write(
+            "tests/test_calc.py",
+            "from calc import add\n\ndef test_add():\n    assert add(2, 3) == 5\n",
+        )
+        self.commit("初始化计算模块")
+
+        self.httpd = create_server(
+            host="127.0.0.1",
+            port=0,
+            data_dir=self.data,
+            web_dir=WEB_DIR,
+            health_probe=_mock_probe,
+        )
+        host, port = self.httpd.server_address[:2]
+        self.base_url = f"http://{host}:{port}"
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        self.thread = threading.Thread(target=self.httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        self.thread.start()
+        self.addCleanup(self._stop_server)
+
+    def _stop_server(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.thread.join(timeout=3)
+
+    def request(self, method: str, path: str, body: dict | bytes | None = None, headers: dict | None = None):
+        req_headers = dict(headers or {})
+        raw_body = None
+        if isinstance(body, dict):
+            raw_body = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            req_headers.setdefault("Content-Type", "application/json; charset=utf-8")
+        elif isinstance(body, bytes):
+            raw_body = body
+        req = urllib.request.Request(f"{self.base_url}{path}", data=raw_body, headers=req_headers, method=method)
+        try:
+            with self.opener.open(req, timeout=15) as resp:
+                ctype = resp.headers.get("Content-Type", "")
+                payload = resp.read()
+                parsed = json.loads(payload.decode("utf-8")) if "application/json" in ctype else payload.decode("utf-8")
+                return resp.status, parsed, dict(resp.headers)
+        except HTTPError as err:
+            with err:
+                ctype = err.headers.get("Content-Type", "")
+                payload = err.read()
+                parsed = json.loads(payload.decode("utf-8")) if "application/json" in ctype else payload.decode("utf-8")
+                return err.code, parsed, dict(err.headers)
+
+    def test_loopback_host_security_enforcement(self):
+        self.assertEqual(validate_loopback_host("127.0.0.1"), "127.0.0.1")
+        self.assertEqual(validate_loopback_host("localhost"), "127.0.0.1")
+        for forbidden in ("0.0.0.0", "::", "192.168.1.10", "10.0.0.1", "example.com", ""):
+            with self.subTest(host=forbidden), self.assertRaises(ValueError):
+                create_server(host=forbidden, port=0, data_dir=self.data)
+
+        code, out = self.command(
+            [sys.executable, str(CLI), "--data-dir", str(self.data), "serve", "--host", "0.0.0.0", "--port", "0"],
+            check=False,
+        )
+        self.assertNotEqual(code, 0)
+        self.assertIn("安全限制", out)
+
+    def test_health_static_offline_purity_and_traversal_defense(self):
+        status, health, _ = self.request("GET", "/api/health")
+        self.assertEqual(status, 200)
+        self.assertEqual(health["status"], "ok")
+        self.assertEqual(health["host"], "127.0.0.1")
+        self.assertTrue(health["runners"]["codex_cli"]["available"])
+        self.assertIn("qwen3.5:9b", health["runners"]["ollama_http"]["models"])
+        self.assertTrue(health["runners"]["handoff_pack"]["available"])
+
+        for asset, expected_mime in (
+            ("/", "text/html"),
+            ("/styles.css", "text/css"),
+            ("/app.js", "application/javascript"),
+            ("/modules/diff.js", "application/javascript"),
+        ):
+            code, content, hdrs = self.request("GET", asset)
+            self.assertEqual(code, 200, asset)
+            self.assertIn(expected_mime, hdrs.get("Content-Type", ""))
+            if asset in ("/", "/styles.css"):
+                # 确保零外网 CDN 阻塞依赖（仅允许 w3.org 的内联 SVG namespace 常量）
+                cleaned = content.replace("http://www.w3.org/2000/svg", "")
+                self.assertNotIn("https://", cleaned)
+                self.assertNotIn("http://", cleaned)
+
+        for attack in ("/../alloy_cli.py", "/%2e%2e/README.md", "/.gitignore", "/nonexistent.js"):
+            code, body, _ = self.request("GET", attack)
+            self.assertEqual(code, 404, attack)
+            self.assertEqual(body["error"]["code"], "not_found")
+
+    def test_validation_and_error_json_contract(self):
+        code, body, _ = self.request("POST", "/api/health", {})
+        self.assertEqual(code, 405)
+        self.assertEqual(body["error"]["code"], "method_not_allowed")
+
+        code, body, _ = self.request("GET", "/api/does_not_exist")
+        self.assertEqual(code, 404)
+        self.assertEqual(body["error"]["code"], "not_found")
+
+        code, body, _ = self.request("POST", "/api/slice", b"{bad json", {"Content-Type": "application/json"})
+        self.assertEqual(code, 400)
+        self.assertEqual(body["error"]["code"], "bad_request")
+
+        code, body, _ = self.request("POST", "/api/slice", {"repo_path": str(self.repo), "targets": []})
+        self.assertEqual(code, 400)
+
+        oversized = b"x" * (1024 * 1024 + 16)
+        code, body, _ = self.request("POST", "/api/slice", oversized, {"Content-Type": "application/json"})
+        self.assertEqual(code, 413)
+        self.assertEqual(body["error"]["code"], "payload_too_large")
+
+    def test_repo_inspect_and_slice_lifecycle(self):
+        code, inspected, _ = self.request("GET", f"/api/repo/inspect?repo={self.repo}")
+        self.assertEqual(code, 200)
+        self.assertEqual(inspected["repo_path"], str(self.repo))
+        file_paths = [f["path"] for f in inspected["files"]]
+        self.assertIn("calc.py", file_paths)
+
+        code, created, _ = self.request(
+            "POST",
+            "/api/slice",
+            {
+                "repo_path": str(self.repo),
+                "targets": ["calc.py:add"],
+                "token_budget": 4000,
+                "max_chars": 16000,
+            },
+        )
+        self.assertEqual(code, 201)
+        self.assertIn("def add", created["markdown"])
+        self.assertTrue(any(f["path"] == "calc.py" for f in created["files"]))
+
+        code, listed, _ = self.request("GET", "/api/slices")
+        self.assertEqual(code, 200)
+        self.assertEqual(len(listed["slices"]), 1)
+        self.assertEqual(listed["slices"][0]["id"], created["id"])
+
+        code, loaded, _ = self.request("GET", f"/api/slices/{created['id']}")
+        self.assertEqual(code, 200)
+        self.assertEqual(loaded["markdown"], created["markdown"])
+
+    def test_blind_arena_redaction_reveal_patch_ledger_and_cleanup(self):
+        secret_models = ["SecretModel-Carbon", "SecretModel-Sol"]
+        code, run, _ = self.request(
+            "POST",
+            "/api/arena/runs",
+            {
+                "repo_path": str(self.repo),
+                "targets": ["calc.py:add"],
+                "title": "修复加法逻辑",
+                "prompt": "使 add(2, 3) 返回 5",
+                "category": "修复",
+                "test_cmd": 'python3 -c "from calc import add; assert add(2, 3) == 5"',
+                "models": secret_models,
+            },
+        )
+        self.assertEqual(code, 201)
+        run_id = run["id"]
+        self.assertFalse(run["revealed"])
+
+        # 未揭晓阶段：创建返回、列表、详情均不得泄漏真实模型名或 runner_type
+        _, runs_list, _ = self.request("GET", "/api/arena/runs")
+        _, run_detail, _ = self.request("GET", f"/api/arena/runs/{run_id}")
+        for snapshot in (run, runs_list, run_detail):
+            serialized = json.dumps(snapshot, ensure_ascii=False)
+            for forbidden in (*secret_models, "handoff_pack", "model_name", "runner_type"):
+                self.assertNotIn(forbidden, serialized)
+
+        # 未回收完成前禁止提前裁决或导出补丁
+        code, _, _ = self.request("POST", f"/api/arena/runs/{run_id}/decide", {"winner": "slot_a"})
+        self.assertEqual(code, 409)
+        code, _, _ = self.request("GET", f"/api/arena/runs/{run_id}/patch")
+        self.assertEqual(code, 409)
+
+        # 修改两个隔离 Worktree（故意在代码中混入真实模型名以验证测试输出与 Diff 脱敏）
+        candidates = {c["slot_label"]: c for c in run_detail["candidates"]}
+        self.assertTrue(Path(candidates["slot_a"]["pack_path"]).is_file())
+        wt_a = Path(candidates["slot_a"]["worktree_path"])
+        wt_b = Path(candidates["slot_b"]["worktree_path"])
+        (wt_a / "calc.py").write_text(
+            "def add(a: int, b: int) -> int:\n    # SecretModel-Carbon handoff_pack\n    return a + b\n",
+            encoding="utf-8",
+        )
+        (wt_b / "calc.py").write_text(
+            "def add(a: int, b: int) -> int:\n    print('SecretModel-Sol')\n    return a * b\n",
+            encoding="utf-8",
+        )
+
+        code_a, col_a, _ = self.request("POST", f"/api/arena/runs/{run_id}/candidates/slot_a/collect")
+        code_b, col_b, _ = self.request("POST", f"/api/arena/runs/{run_id}/candidates/slot_b/collect")
+        self.assertEqual(code_a, 200)
+        self.assertEqual(code_b, 200)
+        self.assertEqual(col_a["test_exit_code"], 0)
+        self.assertNotEqual(col_b["test_exit_code"], 0)
+        self.assertEqual(col_b["run_status"], "evaluated")
+
+        for col in (col_a, col_b):
+            dumped = json.dumps(col, ensure_ascii=False)
+            for forbidden in (*secret_models, "handoff_pack", "model_name"):
+                self.assertNotIn(forbidden, dumped)
+
+        # 提交盲选胜者 -> 揭晓真实模型、写入账本、导出补丁
+        code, decided, _ = self.request("POST", f"/api/arena/runs/{run_id}/decide", {"winner": "slot_a"})
+        self.assertEqual(code, 200)
+        self.assertTrue(decided["revealed"])
+        self.assertEqual(decided["winner_slot"], "slot_a")
+        self.assertEqual({c["model_name"] for c in decided["candidates"]}, set(secret_models))
+        self.assertTrue(Path(decided["patch_path"]).is_file())
+
+        # 下载胜者补丁并校验可无损 git apply --check
+        code, patch_text, patch_hdrs = self.request("GET", f"/api/arena/runs/{run_id}/patch")
+        self.assertEqual(code, 200)
+        self.assertIn("text/x-diff", patch_hdrs.get("Content-Type", ""))
+        self.assertIn("+    return a + b", patch_text)
+        self.git("apply", "--check", decided["patch_path"])
+
+        # 验证效能账本聚合与按类别筛选
+        code, ledger_all, _ = self.request("GET", "/api/ledger/summary")
+        self.assertEqual(code, 200)
+        self.assertEqual(ledger_all["totals"]["entries"], 2)
+        self.assertEqual(ledger_all["totals"]["models"], 2)
+        self.assertEqual(ledger_all["categories"], ["修复"])
+        self.assertEqual(len(ledger_all["by_model"]), 2)
+
+        code, ledger_empty, _ = self.request("GET", f"/api/ledger/summary?category={quote('不存在的类别')}")
+        self.assertEqual(code, 200)
+        self.assertEqual(ledger_empty["summary"], [])
+        self.assertEqual(ledger_empty["categories"], ["修复"])
+
+        # 安全清理临时 Worktree 与分支
+        code, cleaned, _ = self.request("POST", f"/api/arena/runs/{run_id}/cleanup")
+        self.assertEqual(code, 200)
+        self.assertEqual(cleaned["status"], "cleaned")
+        self.assertFalse(wt_a.exists())
+        self.assertFalse(wt_b.exists())
+        self.assertEqual(self.git("branch", "--list", "alloy/*"), "")
+
+    def test_cli_serve_graceful_sigint_shutdown(self):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            free_port = sock.getsockname()[1]
+
+        proc = subprocess.Popen(
+            [sys.executable, str(CLI), "--data-dir", str(self.data), "serve", "--port", str(free_port)],
+            cwd=self.root,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        try:
+            deadline = time.monotonic() + 8.0
+            ready = False
+            while time.monotonic() < deadline:
+                try:
+                    req = urllib.request.Request(f"http://127.0.0.1:{free_port}/api/health")
+                    with self.opener.open(req, timeout=1.0) as resp:
+                        if resp.status == 200:
+                            ready = True
+                            break
+                except Exception:
+                    time.sleep(0.1)
+            self.assertTrue(ready, "CLI serve 未在预期时间内就绪")
+            proc.send_signal(signal.SIGINT)
+            out, _ = proc.communicate(timeout=5)
+            self.assertEqual(proc.returncode, 0, out)
+            self.assertIn("已安全关闭", out)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=3)
