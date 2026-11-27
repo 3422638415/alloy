@@ -1,7 +1,7 @@
 """Runner 接收已隔离的任务；统一验收与揭晓由竞技场处理。"""
 
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from ..models import ArenaRun, CandidateSlot, RunState, SlicePack
@@ -15,6 +15,9 @@ class RunnerTask:
     data_dir: Path
     collect_argv: list[str]
 
+    def model_prompt(self) -> str:
+        return f"# {self.run.task_title}\n\n{self.run.task_prompt}\n\n{self.pack.to_markdown()}"
+
 
 @dataclass
 class RunnerResult:
@@ -23,6 +26,12 @@ class RunnerResult:
     output_tokens: int | None = None
     est_cost_usd: float | None = None
     notes: str = ""
+    duration_ms: int | None = None
+    exit_code: int | None = None
+    stdout: str = field(default="", repr=False)
+    stderr: str = field(default="", repr=False)
+    timed_out: bool = False
+    truncated: bool = False
 
 
 class Runner(ABC):

@@ -5,7 +5,9 @@ import os
 import selectors
 import signal
 import subprocess
+import tempfile
 import time
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -21,7 +23,8 @@ class Output:
 
 
 def run(argv: list[str], cwd: Path, *, timeout: float, limit: int,
-        git_env: dict[str, str] | None = None, separate_stderr: bool = False) -> Output:
+        git_env: dict[str, str] | None = None, separate_stderr: bool = False,
+        input_data: bytes | None = None) -> Output:
     if not math.isfinite(timeout) or timeout <= 0 or limit < 1 or not argv:
         raise ValueError("命令、超时或输出上限无效")
     # 仅传递定位工具链和区域设置需要的变量，避免继承凭证或 Git 重定向。
@@ -34,9 +37,18 @@ def run(argv: list[str], cwd: Path, *, timeout: float, limit: int,
     start = time.monotonic()
     data, errors = bytearray(), bytearray()
     truncated = timed_out = False
-    with subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
-                          stdout=subprocess.PIPE, stderr=subprocess.PIPE if separate_stderr else subprocess.STDOUT,
-                          start_new_session=True) as proc:
+    with ExitStack() as stack:
+        stdin = subprocess.DEVNULL
+        if input_data is not None:
+            # 避免大段输入写满管道，阻塞标准输出的排空。
+            stdin = stack.enter_context(tempfile.TemporaryFile())
+            stdin.write(input_data)
+            stdin.seek(0)
+        proc = stack.enter_context(subprocess.Popen(
+            argv, cwd=cwd, env=env, stdin=stdin, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE if separate_stderr else subprocess.STDOUT,
+            start_new_session=True,
+        ))
         try:
             with selectors.DefaultSelector() as selector:
                 selector.register(proc.stdout, selectors.EVENT_READ, data)

@@ -48,3 +48,16 @@ $ git status --short
 ```
 
 - 胜者补丁经过 `git apply --check` 并在独立克隆实际应用。第二次清理仍返回 `cleaned`，原仓库的加法文件与未跟踪草稿均保留。两个模型名属于演示输入，本次验收覆盖人工交接协议；自动模型调用与浏览器联调留给后续分支。
+
+## 2026-11-27 — 自动 Runner（feat/runners）
+
+- 实现 Codex 非交互执行与审阅、Ollama 流式与非流式建议、Runner 注册表和只读 CLI 健康检查。代码执行超时复用进程组回收，提示从 stdin 传递。模型请求在测试中使用 Mock。
+- 在 `feat/runners` 运行 `python3 -m unittest discover -s tests -v`，38 项通过。临时组合 `feat/ui-studio` 的代码后，44 项通过。真实 `GET /api/health` 返回 200，调用了注册表探测，并按服务配置返回交接目录。
+- 在 `feat/runners` 运行 `python3 alloy_cli.py health`，字段摘录如下。
+
+```text
+codex_cli.available=true
+codex_cli.version=codex-cli 0.171.0-alpha.13.2
+ollama_http.available=true
+ollama_http.models=["qwen3.5:9b", "bge-m3:latest"]
+```

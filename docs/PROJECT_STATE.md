@@ -3,8 +3,8 @@
 更新时间：2026-11-27
 
 ## 1. 当前版本与 Git 状态
-- 当前阶段：`v0.1` 核心引擎已实现，自动 Runner 与 HTTP / Web 控制台待接入
-- 核心实现分支：`feat/core-engine`
+- 当前阶段：`v0.1` 核心引擎与自动 Runner 适配器已实现，跨分支合并与竞技场自动派发待接入
+- Runner 实现分支：`feat/runners`（基于 `feat/core-engine`）
 - 项目路径：`/Users/dream/Projects/alloy`
 
 ## 2. 已完成
@@ -18,8 +18,8 @@
 
 ## 3. v0.1 进度
 - [x] 核心后端引擎（`alloy/models.py`、`storage.py`、`slicer.py`、`worktree.py`、`alloy_cli.py`）与单元测试（已在 feat/core-engine 验收）
-- [ ] 自动 Runner（`codex_cli.py`、`ollama_http.py`）、注册表与 Mock 测试；人工 `handoff_pack` 已完成（建议主责：GPT-6.2 Sol）
-- [ ] 本地 HTTP API 与高质感 Web 控制台（`alloy/server.py`、`web/`）及端到端盲评演示（建议主责：Gemini 4 Carbon）
+- [x] 自动 Runner（`codex_cli.py`、`ollama_http.py`）、注册表、只读探测与 Mock 测试（已在 `feat/runners` 验收）
+- [x] 本地 HTTP API 与 Web 控制台（已在并行分支 `feat/ui-studio` 验收）
 
 ## 4. 已知约束与注意事项
 - Antigravity 无本机 CLI，Carbon 参与盲评统一通过 `handoff_pack`（结构化交接包 + 独立 Worktree 回收）闭环。

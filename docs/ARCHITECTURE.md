@@ -93,7 +93,11 @@ alloy/
 | `db.ledger_summary()` | 按 `model_name, task_category` 汇总已揭晓候选。返回 `entries, first_pass_rate, win_rate, avg_duration_ms, saved_tokens, total_tokens, est_cost_usd`。胜率分母是该组全部候选记录。 |
 
 - 存储草案的扩展字段为 `arena_runs.task_category`、`arena_candidates.first_pass_ok/retries`、`ledger_entries.saved_tokens`。`duration_ms` 现记录最后一次验收耗时，首次验收结果在重试时保留。节省量按每个候选收到的一份切片估算，取 `max(0, full_repo_tokens - sliced_tokens)`。人工交接的模型实耗与费用为 `null`。
-- `Runner.dispatch(RunnerTask) -> RunnerResult` 是 Sol 的适配入口。任务含内部轮次、候选、切片、数据目录及回收 argv。当前工厂调用 `HandoffPack`，后续注册表可在 `Arena.create` 的派发处替换。交接文件位于 `data/handoffs/<id>/<slot>.json`，含接收模型、任务、最小上下文、目标路径、验收命令和 `collect_command / collect_argv`。它属于执行端，裁判页面使用存储层公开查询。
+- `Runner.dispatch(RunnerTask) -> RunnerResult` 是适配入口。任务含内部轮次、候选、切片、数据目录及回收 argv。`alloy.runners.RUNNERS` 按类型名注册三个适配器。竞技场创建仍通过 `HandoffPack` 派发，交接文件位于 `data/handoffs/<id>/<slot>.json`，含接收模型、任务、最小上下文、目标路径、验收命令和 `collect_command / collect_argv`。
+- `CodexCliRunner` 支持在指定目录调用 `exec(prompt, cwd, model=..., reasoning_effort=...)` 或 `review(cwd, prompt=..., model=..., reasoning_effort=...)`。执行模式使用 Worktree 写入沙箱，审阅模式默认检查未提交改动。自定义提示通过 stdin 传递。超时默认 300 秒，stdout 和 stderr 各默认保留 64 KiB，超时结束进程组并返回 124，无法启动返回 127。
+- `OllamaHttpRunner.generate(prompt, model, stream=False)` 向回环接口请求建议，结果写入 `stdout`。流式可选 `on_chunk` 回调并通过最终记录读取用量。`prompt_eval_count` 和 `eval_count` 对应输入与输出 Token，`total_duration` 由纳秒折算为毫秒。Ollama 未报告耗时时使用本地计时。建议文本由调用方消费。
+- 自动派发成功时 `RunnerResult.status` 为 `running`，等待调用方执行验收。失败时返回 `created`、退出码和固定诊断。结果含 `duration_ms`、`exit_code`、`stdout`、`stderr`、`timed_out`、`truncated`。缺失的用量和费用取 `None`。
+- `python3 alloy_cli.py health` 与 HTTP 健康检查可共用 `probe_local_runners()`。探测仅读取 Codex 版本和 Ollama `/api/tags`，交接目录由 HTTP 服务按其数据目录配置。
 - 补丁来自验收开始前的文件快照，相对开赛提交采集已提交、已暂存、未暂存和未跟踪的非忽略文件，支持二进制。临时索引保护候选原暂存区。原始补丁以 BLOB 保存，展示文本按 UTF-8 解码，无法解码的字节在显示时替换。完整补丁超过 16 MiB 时回收报错，避免产生无法应用的截断文件。补丁默认导出到 `data/patches/<id>/<slot>.patch`。
 - 验收仅适用于可信的本地命令及仓库代码。Worktree 隔离 Git 工作目录；进程仍以当前系统用户身份运行。Git 操作设 30 秒超时，验收使用独立进程组和受限环境，CLI 的 `--test-cmd` 通过 `shlex.split` 解析，直接执行 argv。
 

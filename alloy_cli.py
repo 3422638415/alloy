@@ -7,6 +7,7 @@ import sqlite3
 import sys
 from pathlib import Path
 
+from alloy import runners
 from alloy.arena import Arena, SLOTS
 from alloy.models import SliceRequest
 from alloy.slicer import build_slice
@@ -41,6 +42,7 @@ def arguments():
     parser = Parser(description="Alloy 本地切片、盲评与效能账本")
     parser.add_argument("--data-dir", type=Path, default=DATA_DIR, help="数据库与交接包目录")
     groups = parser.add_subparsers(dest="command", required=True)
+    groups.add_parser("health", help="只读探测本机 Codex 与 Ollama")
     slicing = groups.add_parser("slice", help="生成最小上下文")
     add_targets(slicing)
     slicing.add_argument("--error-stack", default="", help="可选报错堆栈文本")
@@ -93,6 +95,9 @@ def dispatch(args, db):
 
 def main(argv=None):
     args = arguments().parse_args(argv)
+    if args.command == "health":
+        print(json.dumps(runners.probe_local_runners(), ensure_ascii=False, indent=2))
+        return 0
     try:
         with Storage(args.data_dir / "alloy.db") as db:
             print(json.dumps(dispatch(args, db), ensure_ascii=False, indent=2))
