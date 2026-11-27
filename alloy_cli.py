@@ -1,0 +1,106 @@
+"""Alloy 本地核心引擎命令行入口。"""
+
+import argparse
+import json
+import shlex
+import sqlite3
+import sys
+from pathlib import Path
+
+from alloy.arena import Arena, SLOTS
+from alloy.models import SliceRequest
+from alloy.slicer import build_slice
+from alloy.storage import DATA_DIR, Storage
+
+
+class Parser(argparse.ArgumentParser):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, add_help=False, **kwargs)
+        self._positionals.title = "位置参数"
+        self._optionals.title = "选项"
+        self.add_argument("-h", "--help", action="help", help="显示帮助并退出")
+
+    def format_usage(self):
+        return super().format_usage().replace("usage:", "用法：", 1)
+
+    def format_help(self):
+        return super().format_help().replace("usage:", "用法：", 1)
+
+    def error(self, message):
+        self.exit(2, self.format_usage() + f"参数错误：{message}\n")
+
+
+def add_targets(parser):
+    parser.add_argument("--repo", default=".", help="目标 Git 仓库根目录")
+    parser.add_argument("--target", action="append", required=True, help="文件或 文件:限定符号，可重复")
+    parser.add_argument("--max-chars", type=int, default=32000, help="Markdown 字符预算")
+    parser.add_argument("--token-budget", type=int, default=8000, help="估算 Token 预算")
+
+
+def arguments():
+    parser = Parser(description="Alloy 本地切片、盲评与效能账本")
+    parser.add_argument("--data-dir", type=Path, default=DATA_DIR, help="数据库与交接包目录")
+    groups = parser.add_subparsers(dest="command", required=True)
+    slicing = groups.add_parser("slice", help="生成最小上下文")
+    add_targets(slicing)
+    slicing.add_argument("--error-stack", default="", help="可选报错堆栈文本")
+    slicing.add_argument("--markdown", type=Path, help="另存 Markdown 文件")
+    arena = groups.add_parser("arena", help="管理盲评轮次").add_subparsers(dest="action", required=True)
+    create = arena.add_parser("create", help="创建双候选交接任务")
+    add_targets(create)
+    create.add_argument("--title", required=True, help="任务标题")
+    create.add_argument("--prompt", required=True, help="任务说明")
+    create.add_argument("--test-cmd", required=True, help="验收命令，通过 shlex 拆分为 argv")
+    create.add_argument("--model", action="append", required=True, help="候选模型，传入两次")
+    create.add_argument("--category", default="通用", help="账本任务类别")
+    collect = arena.add_parser("collect", help="回收改动并执行验收")
+    collect.add_argument("run_id", help="轮次标识")
+    collect.add_argument("slot", choices=SLOTS, help="匿名槽位")
+    collect.add_argument("--timeout", type=float, default=60, help="验收超时秒数")
+    collect.add_argument("--output-limit", type=int, default=65536, help="验收输出字节上限")
+    decide = arena.add_parser("decide", help="盲选、揭晓并导出胜者补丁")
+    decide.add_argument("run_id", help="轮次标识")
+    decide.add_argument("winner", choices=(*SLOTS, "tie", "discard"), help="胜者、平局或均放弃")
+    cleanup = arena.add_parser("cleanup", help="清理本轮候选工作区与分支")
+    cleanup.add_argument("run_id", help="轮次标识")
+    groups.add_parser("ledger", help="查询效能账本").add_subparsers(
+        dest="action", required=True).add_parser("summary", help="按模型与任务类别汇总")
+    return parser
+
+
+def dispatch(args, db):
+    if args.command == "slice":
+        query = SliceRequest(str(Path(args.repo).resolve()), args.target, args.error_stack,
+                             args.max_chars, args.token_budget)
+        pack = build_slice(query)
+        if args.markdown:
+            args.markdown.write_text(pack.to_markdown(), encoding="utf-8")
+        db.save_slice(pack)
+        return pack.to_dict()
+    if args.command == "ledger":
+        return db.ledger_summary()
+    arena = Arena(db)
+    if args.action == "create":
+        return arena.create(args.repo, args.target, args.title, args.prompt, shlex.split(args.test_cmd),
+                            args.model, category=args.category, max_chars=args.max_chars,
+                            token_budget=args.token_budget)
+    if args.action == "collect":
+        return arena.collect(args.run_id, args.slot, timeout=args.timeout, output_limit=args.output_limit)
+    if args.action == "decide":
+        return arena.decide(args.run_id, args.winner)
+    return arena.cleanup(args.run_id)
+
+
+def main(argv=None):
+    args = arguments().parse_args(argv)
+    try:
+        with Storage(args.data_dir / "alloy.db") as db:
+            print(json.dumps(dispatch(args, db), ensure_ascii=False, indent=2))
+    except (ValueError, OSError, sqlite3.Error) as exc:
+        print(f"操作失败：{exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -71,3 +71,64 @@ alloy/
 - `POST /api/arena/runs/{run_id}/decide`：提交盲选胜者（或平局/均放弃）、写入账本并揭晓真实模型归属。
 - `POST /api/arena/runs/{run_id}/cleanup`：安全清理该轮临时 Worktree 与分支。
 - `GET /api/ledger/summary`：按模型与任务类别聚合一次通过率、胜率、平均耗时、累计省下的 Token 与估算成本。
+
+## 4. 核心引擎已实现的对接契约（feat/core-engine）
+
+### 切片与存储
+
+- `build_slice(SliceRequest(repo_path, targets, error_stack="", max_chars=32000, token_budget=8000))` 返回 `SlicePack`。`to_dict()` / `to_json()` 用于数据交换，`to_markdown()` 为实际投递文本。独立切片读取工作区当前文件，竞技场创建时读取两个槽位共享的开赛提交。
+- `sections` 按优先级排列。每项含 `kind, source, text, start_line, end_line`，行号为原始源码的一基闭区间。文件或限定符号如 `pkg/core.py:Outer.Inner.method` 均可定位。依赖解析覆盖直接调用、静态导入与别名、类构造、可解析的方法和装饰器。动态分派与运行时注入可能缺失。语法错误文件可按整文件提取，按符号定位会报错。
+- Token 估算为字符数除以 4 向上取整。预算覆盖整个 Markdown（含标题和分隔符），JSON 查询元数据另计。全仓基线统计可读的 Python 源文件，跳过符号链接、嵌套仓库、隔离工作区、虚拟环境与缓存。`saving_ratio = 1 - sliced_tokens/full_repo_tokens`，基线为零时取 0；在很小的仓库中，标题与上下文开销可使压缩率为负。
+- 每个本地请求独立使用 `with Storage() as db`，默认数据库为 Alloy 项目下的 `data/alloy.db`，可传入其他路径。切片通过 `save_slice/get_slice/list_slices` 存取。数据库启用 WAL 与外键；`db.transaction()` 用于需要一起提交的多表写入。
+
+### 竞技场、Runner 与账本
+
+| 调用入口 | 行为与返回值 |
+| --- | --- |
+| `Arena(db).create(repo_path, targets, title, prompt, test_cmd, models, *, category="通用", max_chars=32000, token_budget=8000)` | `test_cmd` 是 argv 数组，`models` 是两个候选名。随机分配到 `slot_a/slot_b`，返回公开轮次详情和候选数组。 |
+| `db.list_runs() / db.get_run(id) / db.get_candidate(id, slot)` | 分别返回轮次摘要、含候选的详情和单个候选。揭晓前身份字段和内部备注均省略，用户文案、验收输出和展示 Diff 中匹配的身份字样也会遮盖。页面可将槽位显示为 Slot A / Slot B。 |
+| `Arena(db).collect(id, slot, *, timeout=60, output_limit=65536)` | 返回公开候选快照。默认合并捕获验收输出至 64 KiB，超时结束进程组并记退出码 124，命令无法启动记 127。验收非零仍属于有效回收。两槽均已回收后轮次进入 `evaluated`。 |
+| `Arena(db).decide(id, winner)` | `winner` 接受 `slot_a / slot_b / tie / discard`。原子写入两条账本记录并揭晓。选中槽位时返回 `patch_path`，平局和均放弃返回 `null`。重复相同决策可以重新导出。 |
+| `Arena(db).cleanup(id)` | 删除已验证归属的临时 Worktree、分支和交接文件。返回 `cleaned`，保留采集记录、补丁和原揭晓状态。相同轮次的并发写操作会返回可重试错误。 |
+| `db.ledger_summary()` | 按 `model_name, task_category` 汇总已揭晓候选。返回 `entries, first_pass_rate, win_rate, avg_duration_ms, saved_tokens, total_tokens, est_cost_usd`。胜率分母是该组全部候选记录。 |
+
+- 存储草案的扩展字段为 `arena_runs.task_category`、`arena_candidates.first_pass_ok/retries`、`ledger_entries.saved_tokens`。`duration_ms` 现记录最后一次验收耗时，首次验收结果在重试时保留。节省量按每个候选收到的一份切片估算，取 `max(0, full_repo_tokens - sliced_tokens)`。人工交接的模型实耗与费用为 `null`。
+- `Runner.dispatch(RunnerTask) -> RunnerResult` 是 Sol 的适配入口。任务含内部轮次、候选、切片、数据目录及回收 argv。当前工厂调用 `HandoffPack`，后续注册表可在 `Arena.create` 的派发处替换。交接文件位于 `data/handoffs/<id>/<slot>.json`，含接收模型、任务、最小上下文、目标路径、验收命令和 `collect_command / collect_argv`。它属于执行端，裁判页面使用存储层公开查询。
+- 补丁来自验收开始前的文件快照，相对开赛提交采集已提交、已暂存、未暂存和未跟踪的非忽略文件，支持二进制。临时索引保护候选原暂存区。原始补丁以 BLOB 保存，展示文本按 UTF-8 解码，无法解码的字节在显示时替换。完整补丁超过 16 MiB 时回收报错，避免产生无法应用的截断文件。补丁默认导出到 `data/patches/<id>/<slot>.patch`。
+- 验收仅适用于可信的本地命令及仓库代码。Worktree 隔离 Git 工作目录；进程仍以当前系统用户身份运行。Git 操作设 30 秒超时，验收使用独立进程组和受限环境，CLI 的 `--test-cmd` 通过 `shlex.split` 解析，直接执行 argv。
+
+### CLI 复现
+
+在项目根目录执行 `python3 alloy_cli.py --help` 查看入口。`--data-dir` 是全局参数，置于子命令之前。成功的 CLI 操作将 JSON 写入标准输出，操作错误写入标准错误并返回非零。
+
+以下片段可在同一个 zsh 会话中复现整轮验收，模型槽位按轮随机。所有生成的仓库、账本和补丁都位于打印出的临时目录。
+
+```sh
+cli="$PWD/alloy_cli.py"
+demo=$(mktemp -d)
+repo="$demo/repo"
+echo "$demo"
+git init -q "$repo"
+printf 'def add(a, b):\n    return a - b\n' > "$repo/calc.py"
+python3 -c 'from pathlib import Path; import sys; Path(sys.argv[1]).write_text("# 与目标无关的代码\n"*100)' "$repo/other.py"
+git -C "$repo" add calc.py other.py
+git -C "$repo" -c user.name=Alloy -c user.email=alloy@localhost commit -qm 演示基线
+printf '保留我的草稿\n' > "$repo/scratch.txt"
+alloy() { python3 "$cli" --data-dir "$demo/data" "$@"; }
+alloy slice --repo "$repo" --target calc.py:add --markdown "$demo/slice.md"
+alloy arena create --repo "$repo" --target calc.py:add --title 修复加法 \
+  --prompt '令 add(2,3) 返回 5' --model 演示甲 --model 演示乙 --category 修复 \
+  --test-cmd 'python3 -c "from calc import add; assert add(2,3)==5"' > "$demo/run.json"
+rid=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["id"])' "$demo/run.json")
+printf 'def add(a, b):\n    return a + b\n' > "$repo/.alloy_worktrees/$rid/slot_a/calc.py"
+alloy arena collect "$rid" slot_a
+alloy arena collect "$rid" slot_b
+alloy arena decide "$rid" slot_a
+git clone -q --local "$repo" "$demo/verify"
+git -C "$demo/verify" apply --check "$demo/data/patches/$rid/slot_a.patch"
+git -C "$demo/verify" apply "$demo/data/patches/$rid/slot_a.patch"
+(cd "$demo/verify" && python3 -c 'from calc import add; print(add(2,3)); assert add(2,3)==5')
+alloy ledger summary
+alloy arena cleanup "$rid"
+git -C "$repo" status --short
+```

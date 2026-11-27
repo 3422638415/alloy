@@ -11,3 +11,40 @@
   - 经实测本机无 `agy` CLI 但具备 `codex exec/review` 与 Ollama HTTP，决定 v0.1 原生支持 `codex_cli`、`ollama_http`、`handoff_pack` 三类 Runner。
   - v0.1 后端采用 Python 3 标准库零外部依赖起步，先跑通 Python AST 切片 + Git Worktree 隔离盲评 + SQLite 账本 + 高质感 Web 控制台全链路。
 - **遗留问题 / 下一步**：按 `docs/PROMPTS_V0.1.md` 启动 GPT-6.2 Astra / Sol 与 Gemini 4 Carbon 分支并行开发 v0.1。
+
+## 2026-11-27 — v0.1 核心引擎（feat/core-engine）
+
+- 实现六个 CLI 操作、AST 切片、SQLite 四表、匿名候选的工作区生命周期与桌面交接 Runner。裁判端和 CLI 复用同一业务入口。核心运行及测试均使用 Python 标准库。
+- `python3 -m unittest discover -s tests -v` 的一次完整输出结尾如下。覆盖精确符号及预算、语法容错、受控路径、分支变更保护、超时截断、原始字节与二进制补丁、失败回滚、并发清理、持久化、脱敏、重试、胜负/平局/放弃和幂等操作。
+
+```text
+Ran 20 tests in 5.565s
+
+OK
+```
+
+- 独立 CLI 演示使用临时仓库，将故意写错的减法改成加法，只修改 Slot A。以下为六个实际子命令输出的 JSON 字段摘录；命令及临时仓库构建步骤见 [CLI 复现](ARCHITECTURE.md#cli-复现)。该文档的 zsh 命令块也单独执行过，退出码为 0。
+
+```text
+$ alloy slice --repo . --target calc.py:add …
+{"full_repo_tokens": 283, "sliced_tokens": 19, "saving_ratio": 0.9328621908127208, "truncated": false}
+$ alloy arena create …
+{"id": "47c9840d942e485f88c2978919cd763d", "status": "awaiting_handoff", "revealed": false}
+$ alloy arena collect 47c9840d942e485f88c2978919cd763d slot_a
+{"slot_label": "slot_a", "test_exit_code": 0, "diff_stat": " calc.py | 2 +-\n 1 file changed, 1 insertion(+), 1 deletion(-)\n"}
+$ alloy arena collect 47c9840d942e485f88c2978919cd763d slot_b
+{"slot_label": "slot_b", "test_exit_code": 1, "diff_stat": ""}
+$ alloy arena decide 47c9840d942e485f88c2978919cd763d slot_a
+{"status": "decided", "winner_slot": "slot_a", "revealed": true}
+补丁应用后 add(2,3) = 5
+$ alloy ledger summary
+{"model_name": "演示乙", "task_category": "修复", "entries": 1, "first_pass_rate": 0.0, "win_rate": 0.0, "avg_duration_ms": 29.0, "saved_tokens": 264, "total_tokens": null, "est_cost_usd": null}
+{"model_name": "演示甲", "task_category": "修复", "entries": 1, "first_pass_rate": 1.0, "win_rate": 1.0, "avg_duration_ms": 14.0, "saved_tokens": 264, "total_tokens": null, "est_cost_usd": null}
+$ alloy arena cleanup 47c9840d942e485f88c2978919cd763d
+{"status": "cleaned", "winner_slot": "slot_a", "revealed": true}
+$ git status --short
+?? scratch.txt
+剩余临时分支 0
+```
+
+- 胜者补丁经过 `git apply --check` 并在独立克隆实际应用。第二次清理仍返回 `cleaned`，原仓库的加法文件与未跟踪草稿均保留。两个模型名属于演示输入，本次验收覆盖人工交接协议；自动模型调用与浏览器联调留给后续分支。
