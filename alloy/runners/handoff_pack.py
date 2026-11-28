@@ -20,6 +20,8 @@ class HandoffPack(Runner):
             "collect_argv": task.collect_argv, "collect_command": shlex.join(task.collect_argv),
             "instructions": "在指定工作区完成修改，然后执行 collect_command 回收改动并验收。",
         }
+        if task.candidate.reasoning_effort is not None:
+            payload["reasoning_effort"] = task.candidate.reasoning_effort
         with path.open("x", encoding="utf-8") as stream:
             json.dump(payload, stream, ensure_ascii=False, indent=2)
         return RunnerResult("awaiting_handoff")

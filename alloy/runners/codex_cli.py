@@ -61,7 +61,7 @@ class CodexCliRunner(Runner):
 
     def dispatch(self, task: RunnerTask) -> RunnerResult:
         return self.exec(task.model_prompt(), task.candidate.worktree_path,
-                         model=task.candidate.model_name)
+                         model=task.candidate.model_name, reasoning_effort=task.candidate.reasoning_effort)
 
     def exec(self, prompt: str, cwd: str | Path, *, model: str | None = None,
              reasoning_effort: str | None = None) -> RunnerResult:

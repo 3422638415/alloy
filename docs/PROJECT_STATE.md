@@ -1,10 +1,10 @@
 # Alloy 项目状态（PROJECT_STATE.md）
 
-更新时间：2026-11-27
+更新时间：2026-11-28
 
 ## 1. 当前版本与 Git 状态
 - 当前阶段：`v0.1` 核心引擎、自动 Runner、本地 HTTP API 和 Web 控制台已集成
-- 当前分支：`main`（已集成 `feat/core-engine`、`feat/runners`、`feat/ui-studio`）
+- 本次交付分支：`feat/auto-dispatch`，基于已集成三个功能分支的 `main`（6359a7c）
 - 项目路径：`/Users/dream/Projects/alloy`
 
 ## 2. 已完成
@@ -19,6 +19,8 @@
 - `feat/ui-studio` 的全量 26 项自动化测试（`python3 -m unittest discover -s tests -v`，含 `tests/test_server.py` 6 项服务端端到端集成测试）全部通过，并在真实浏览器完成三大视图联调验收（控制台 0 报错）。
 - `main` 合并验收通过全部 44 项测试。实测 `health` 及 `GET /api/health` 识别到 Codex 与两个 Ollama 模型，HTTP 保留人工交接状态及数据目录。已通过普通 `git worktree remove` 移除 Runner 临时 Worktree。
 
+- `feat/auto-dispatch` 已接通槽位级配置、双线程后台派发、统一验收、单轮取消、建议文件与 CLI 进度查询。旧库按缺失列原地升级。全量 59 项测试通过，包含独立 CLI 进程间的排队与脱敏验证。
+
 ## 3. v0.1 进度
 - [x] 核心后端引擎（`alloy/models.py`、`storage.py`、`slicer.py`、`worktree.py`、`alloy_cli.py`）与单元测试（已在 `feat/core-engine` 验收）
 - [x] 自动 Runner（`codex_cli.py`、`ollama_http.py`）、注册表、只读探测与 Mock 测试（已在 `feat/runners` 验收）
@@ -26,5 +28,5 @@
 
 ## 4. 已知约束与注意事项
 - Antigravity 无本机 CLI，Carbon 参与盲评统一通过 `handoff_pack`（结构化交接包 + 独立 Worktree 回收）闭环。
-- `alloy/server.py` 通过 `alloy.runners.probe_local_runners()` 获取自动 Runner 状态，按服务的数据目录补充人工交接信息。竞技场自动派发留待后续接入。
+- `alloy/server.py` 通过 `alloy.runners.probe_local_runners()` 获取自动 Runner 状态，按服务的数据目录补充人工交接信息。HTTP 创建接口已支持 `slot_specs`；现有 Web 创建表单继续使用兼容的模型列表，Carbon 可按架构文档第 5 节接入槽位配置和状态轮询。
 - v0.1 后端保持 Python 3 标准库零第三方依赖，前端零外网 CDN 依赖，保障 Apple Silicon 本机毫秒级离线启动与稳定性。

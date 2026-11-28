@@ -3,6 +3,7 @@
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from pathlib import Path
+from threading import Event
 
 from ..models import ArenaRun, CandidateSlot, RunState, SlicePack
 
@@ -14,6 +15,7 @@ class RunnerTask:
     pack: SlicePack
     data_dir: Path
     collect_argv: list[str]
+    cancel_event: Event | None = None
 
     def model_prompt(self) -> str:
         return f"# {self.run.task_title}\n\n{self.run.task_prompt}\n\n{self.pack.to_markdown()}"

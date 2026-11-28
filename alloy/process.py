@@ -4,12 +4,49 @@ import math
 import os
 import selectors
 import signal
+import socket
 import subprocess
 import tempfile
+import threading
+from concurrent.futures import CancelledError
+from contextvars import ContextVar
+from weakref import ref
 import time
 from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
+
+
+class Cancellation(threading.Event):
+    """取消阻塞在本机 HTTP 响应头或响应体上的请求。"""
+
+    def __init__(self):
+        super().__init__()
+        self._socket_lock = threading.Lock()
+        self._socket = None
+
+    def attach(self, sock):
+        with self._socket_lock:
+            self._socket = ref(sock)
+            if self.is_set():
+                self._interrupt()
+
+    def _interrupt(self):
+        sock = self._socket() if self._socket else None
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+    def set(self):
+        with self._socket_lock:
+            super().set()
+            self._interrupt()
+
+
+# 后台线程内的 Git / 验收 / 模型子进程共享同一取消信号。
+cancel_scope: ContextVar[Cancellation | None] = ContextVar("alloy_cancel", default=None)
 
 
 @dataclass
@@ -34,6 +71,9 @@ def run(argv: list[str], cwd: Path, *, timeout: float, limit: int,
     env.update(GIT_TERMINAL_PROMPT="0", GIT_PAGER="cat", GIT_CONFIG_NOSYSTEM="1",
                GIT_CONFIG_GLOBAL=os.devnull, PYTHONDONTWRITEBYTECODE="1")
     env.update(git_env or {})
+    cancel = cancel_scope.get()
+    if cancel and cancel.is_set():
+        raise CancelledError
     start = time.monotonic()
     data, errors = bytearray(), bytearray()
     truncated = timed_out = False
@@ -58,7 +98,9 @@ def run(argv: list[str], cwd: Path, *, timeout: float, limit: int,
                     remaining = start + timeout - time.monotonic()
                     if remaining <= 0:
                         raise subprocess.TimeoutExpired(argv, timeout)
-                    for key, _ in selector.select(remaining):
+                    if cancel and cancel.is_set():
+                        raise CancelledError
+                    for key, _ in selector.select(min(remaining, 0.15) if cancel else remaining):
                         chunk = os.read(key.fd, 65536)
                         if not chunk:
                             selector.unregister(key.fileobj)
@@ -66,7 +108,16 @@ def run(argv: list[str], cwd: Path, *, timeout: float, limit: int,
                         room = limit - len(key.data)
                         key.data.extend(chunk[:room])
                         truncated |= len(chunk) > room
-            proc.wait(timeout=max(0, start + timeout - time.monotonic()))
+            while proc.poll() is None:
+                remaining = start + timeout - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(argv, timeout)
+                if cancel and cancel.is_set():
+                    raise CancelledError
+                try:
+                    proc.wait(timeout=min(remaining, 0.15) if cancel else remaining)
+                except subprocess.TimeoutExpired:
+                    continue
         except subprocess.TimeoutExpired:
             timed_out = True
         finally:

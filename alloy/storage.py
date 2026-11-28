@@ -1,5 +1,6 @@
 """SQLite 存储。每个请求打开一个连接，多表状态更新使用显式事务。"""
 
+import fcntl
 import json
 import re
 import sqlite3
@@ -41,6 +42,14 @@ CREATE TABLE IF NOT EXISTS ledger_entries (
 """
 
 
+CANDIDATE_COLUMNS = {
+    "runner_truncated": "INTEGER NOT NULL DEFAULT 0",
+    "reasoning_effort": "TEXT", "artifact_path": "TEXT", "runner_stdout": "TEXT NOT NULL DEFAULT ''",
+    "runner_stderr": "TEXT NOT NULL DEFAULT ''", "runner_duration_ms": "INTEGER",
+    "test_duration_ms": "INTEGER", "runner_exit_code": "INTEGER", "error_message": "TEXT NOT NULL DEFAULT ''",
+}
+
+
 class Storage:
     def __init__(self, path=DATA_DIR / "alloy.db"):
         self.path = Path(path).resolve()
@@ -48,8 +57,24 @@ class Storage:
         self.conn = sqlite3.connect(self.path, isolation_level=None, timeout=5)
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA foreign_keys=ON")
-        self.conn.execute("PRAGMA journal_mode=WAL")
-        self.conn.executescript(SCHEMA)
+        try:
+            # 首次切换 WAL 时 SQLite 可能直接返回 BUSY；所有进程按同一顺序初始化。
+            lock_path = self.path.with_name(self.path.name + ".schema.lock")
+            with lock_path.open("a") as schema_lock:
+                fcntl.flock(schema_lock, fcntl.LOCK_EX)
+                self.conn.execute("PRAGMA journal_mode=WAL")
+                self.conn.executescript(SCHEMA)
+                missing = CANDIDATE_COLUMNS.keys() - self._columns()
+                if missing:
+                    with self.transaction():
+                        for name in sorted(missing):
+                            self.conn.execute(f"ALTER TABLE arena_candidates ADD COLUMN {name} {CANDIDATE_COLUMNS[name]}")
+        except BaseException:
+            self.conn.close()
+            raise
+
+    def _columns(self):
+        return {row["name"] for row in self.conn.execute("PRAGMA table_info(arena_candidates)")}
 
     def __enter__(self):
         return self
@@ -137,21 +162,30 @@ class Storage:
         return row
 
     def _identity_pattern(self, run_id):
-        rows = self.conn.execute("SELECT model_name,runner_type FROM arena_candidates WHERE run_id=?",
+        rows = self.conn.execute("SELECT model_name,runner_type,reasoning_effort FROM arena_candidates WHERE run_id=?",
                                  (run_id,))
-        names = sorted({name for row in rows for name in row if name}, key=len, reverse=True)
-        return re.compile("|".join(map(re.escape, names)), re.IGNORECASE) if names else None
+        keywords = {"codex_cli", "ollama_http", "handoff_pack", "codex", "ollama", "openai",
+                    "gemini", "antigravity", "gpt", "qwen", "codexcli"}
+        names = sorted(keywords | {name for row in rows for name in row if name}, key=len, reverse=True)
+        return re.compile("|".join(map(re.escape, names)) + r"|\bcli\b", re.IGNORECASE)
 
     @staticmethod
     def _public(row, revealed, identities):
         row = dict(row)
         if not revealed:
-            for name in ("model_name", "runner_type", "notes"):
+            for name in ("model_name", "runner_type", "reasoning_effort", "runner_stdout", "runner_stderr", "notes"):
                 row.pop(name)
         row["diff_patch"] = row["diff_patch"].decode(errors="replace")
+        row["runner_truncated"] = bool(row["runner_truncated"])
         if identities:
-            for key in ("test_output", "diff_stat", "diff_patch"):
+            for key in ("test_output", "diff_stat", "diff_patch", "error_message", "worktree_path", "branch_name"):
                 row[key] = identities.sub("〔已隐藏〕", row[key])
+            if row["artifact_path"]:
+                row["artifact_path"] = identities.sub("〔已隐藏〕", row["artifact_path"])
+        row["execution_summary"] = row["error_message"] or {
+            "queued": "等待执行", "executing": "执行中", "awaiting_handoff": "等待人工回收",
+            "evaluated": "验收完成", "decided": "已裁决", "cleaned": "已清理",
+        }.get(row["status"], "准备中")
         if row["first_pass_ok"] is not None:
             row["first_pass_ok"] = bool(row["first_pass_ok"])
         return row
@@ -161,10 +195,20 @@ class Storage:
         if identities:
             for key in ("task_title", "task_prompt", "task_category"):
                 row[key] = identities.sub("〔已隐藏〕", row[key])
+            row["repo_path"] = identities.sub("〔已隐藏〕", row["repo_path"])
             row["test_cmd"] = [identities.sub("〔已隐藏〕", arg) for arg in row["test_cmd"]]
         return row, identities
 
     def get_run(self, run_id):
+        if self.conn.in_transaction:
+            return self._run_detail(run_id)
+        self.conn.execute("BEGIN")
+        try:
+            return self._run_detail(run_id)
+        finally:
+            self.conn.rollback()
+
+    def _run_detail(self, run_id):
         run, identities = self._public_run(self._run(run_id))
         run["candidates"] = [self._public(row, run["revealed"], identities) for row in self.conn.execute(
             "SELECT * FROM arena_candidates WHERE run_id=? ORDER BY slot_label", (run_id,))]
@@ -181,15 +225,25 @@ class Storage:
 
     def record_collection(self, run_id, slot, result):
         self.conn.execute("""
-          UPDATE arena_candidates SET status='evaluated',duration_ms=?,test_exit_code=?,
+          UPDATE arena_candidates SET status='evaluated',duration_ms=coalesce(runner_duration_ms,?),test_duration_ms=?,test_exit_code=?,
             test_output=?,diff_stat=?,diff_patch=?,first_pass_ok=coalesce(first_pass_ok,?),
             retries=retries+(test_exit_code IS NOT NULL) WHERE run_id=? AND slot_label=?
-        """, (result.duration_ms, result.test_exit_code, result.test_output, result.diff_stat,
+        """, (result.duration_ms, result.duration_ms, result.test_exit_code, result.test_output, result.diff_stat,
               result.patch, result.test_exit_code == 0, run_id, slot))
-        self.conn.execute("""
-          UPDATE arena_runs SET status='evaluated' WHERE id=? AND NOT EXISTS (
-            SELECT 1 FROM arena_candidates WHERE run_id=? AND status!='evaluated')
-        """, (run_id, run_id))
+        self.refresh_status(run_id)
+
+    def refresh_status(self, run_id):
+        states = {r[0] for r in self.conn.execute("SELECT status FROM arena_candidates WHERE run_id=?", (run_id,))}
+        if states & {"queued", "executing"}:
+            status = "running"
+        elif "awaiting_handoff" in states:
+            status = "awaiting_handoff"
+        elif "failed" in states:
+            status = "failed"
+        else:
+            status = "evaluated"
+        self.conn.execute("UPDATE arena_runs SET status=? WHERE id=? AND status NOT IN "
+                          "('cancelling','cleaned','decided')", (status, run_id))
 
     def list_entries(self):
         return [dict(row) for row in self.conn.execute("""

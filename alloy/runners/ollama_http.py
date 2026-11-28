@@ -5,13 +5,27 @@ import math
 import time
 import urllib.request
 from collections.abc import Callable
-from http.client import HTTPException
+from http.client import HTTPException, HTTPConnection
 from urllib.error import HTTPError, URLError
 
+from ..process import cancel_scope
 from .base import Runner, RunnerResult, RunnerTask
 
 BASE_URL = "http://127.0.0.1:11434"
 MAX_RESPONSE_BYTES = 1024 * 1024
+
+
+class _Connection(HTTPConnection):
+    def connect(self):
+        super().connect()
+        cancel = cancel_scope.get()
+        if cancel is not None:
+            cancel.attach(self.sock)
+
+
+class _LocalHTTP(urllib.request.HTTPHandler):
+    def http_open(self, req):
+        return self.do_open(_Connection, req)
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -62,7 +76,7 @@ class OllamaHttpRunner(Runner):
             raise ValueError("Ollama 超时或输出上限无效")
         self.timeout = timeout
         self.output_limit = output_limit
-        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect(), _LocalHTTP())
 
     def probe(self) -> dict:
         req = urllib.request.Request(f"{BASE_URL}/api/tags", method="GET")

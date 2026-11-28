@@ -9,7 +9,7 @@ from pathlib import Path
 
 from alloy import runners
 from alloy.arena import Arena, SLOTS
-from alloy.models import SliceRequest
+from alloy.models import EFFORTS, SliceRequest, SlotSpec
 from alloy.server import serve_forever
 from alloy.slicer import build_slice
 from alloy.storage import DATA_DIR, Storage
@@ -54,7 +54,12 @@ def arguments():
     create.add_argument("--title", required=True, help="任务标题")
     create.add_argument("--prompt", required=True, help="任务说明")
     create.add_argument("--test-cmd", required=True, help="验收命令，通过 shlex 拆分为 argv")
-    create.add_argument("--model", action="append", required=True, help="候选模型，传入两次")
+    config = create.add_mutually_exclusive_group(required=True)
+    config.add_argument("--model", action="append", help="候选模型，传入两次")
+    config.add_argument("--models", nargs=2, help="两个交接模型")
+    config.add_argument("--slot-spec", action="append", help="运行器:模型[:推理强度]，传入两次")
+    status = arena.add_parser("status", help="查询盲评实时进度")
+    status.add_argument("run_id", help="轮次标识")
     create.add_argument("--category", default="通用", help="账本任务类别")
     collect = arena.add_parser("collect", help="回收改动并执行验收")
     collect.add_argument("run_id", help="轮次标识")
@@ -74,6 +79,16 @@ def arguments():
     return parser
 
 
+def parse_slot(value):
+    kind, sep, name = value.partition(":")
+    if not sep:
+        raise ValueError("槽位格式为 运行器:模型[:推理强度]")
+    model, sep, effort = name.rpartition(":")
+    if sep and effort in EFFORTS:
+        return SlotSpec(kind, model, effort)
+    return SlotSpec(kind, name)
+
+
 def dispatch(args, db):
     if args.command == "slice":
         query = SliceRequest(str(Path(args.repo).resolve()), args.target, args.error_stack,
@@ -86,9 +101,12 @@ def dispatch(args, db):
     if args.command == "ledger":
         return db.ledger_summary()
     arena = Arena(db)
+    if args.action == "status":
+        return arena.status(args.run_id)
     if args.action == "create":
         return arena.create(args.repo, args.target, args.title, args.prompt, shlex.split(args.test_cmd),
-                            args.model, category=args.category, max_chars=args.max_chars,
+                            args.model or args.models, slot_specs=[parse_slot(v) for v in args.slot_spec] if args.slot_spec else None,
+                            category=args.category, max_chars=args.max_chars,
                             token_budget=args.token_budget)
     if args.action == "collect":
         return arena.collect(args.run_id, args.slot, timeout=args.timeout, output_limit=args.output_limit)

@@ -64,7 +64,25 @@ class SlicePack(JsonModel):
         return "\n\n".join(s.header() + s.text for s in self.sections)
 
 
-RunState = Literal["created", "running", "awaiting_handoff", "evaluated", "decided", "cleaned"]
+RunState = Literal["created", "running", "queued", "executing", "awaiting_handoff", "failed",
+                   "evaluated", "decided", "cancelling", "cleaned"]
+
+EFFORTS = {"minimal", "low", "medium", "high", "xhigh"}
+
+
+@dataclass(frozen=True)
+class SlotSpec(JsonModel):
+    runner_type: Literal["handoff_pack", "codex_cli", "ollama_http"]
+    model_name: str
+    reasoning_effort: str | None = None
+
+    def __post_init__(self):
+        if self.runner_type not in ("handoff_pack", "codex_cli", "ollama_http"):
+            raise ValueError("不支持的槽位运行器")
+        if not isinstance(self.model_name, str) or not self.model_name.strip():
+            raise ValueError("候选模型名称不能为空")
+        if self.reasoning_effort is not None and self.reasoning_effort not in EFFORTS:
+            raise ValueError("不支持的推理强度")
 
 
 @dataclass
@@ -106,6 +124,15 @@ class CandidateSlot(JsonModel):
     notes: str = ""
     first_pass_ok: bool | None = None
     retries: int = 0
+    reasoning_effort: str | None = None
+    artifact_path: str | None = None
+    runner_stdout: str = ""
+    runner_stderr: str = ""
+    runner_duration_ms: int | None = None
+    test_duration_ms: int | None = None
+    runner_exit_code: int | None = None
+    runner_truncated: bool = False
+    error_message: str = ""
 
 
 @dataclass

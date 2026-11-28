@@ -45,7 +45,7 @@ alloy/
 - **输出**：结构化 JSON + 一键可读 Markdown 切片包。
 
 ### 2.2 Git Worktree 盲评竞技场（`alloy/worktree.py`）
-- **状态机**：`created` → `running` → `awaiting_handoff`（仅 `handoff_pack`）→ `evaluated` → `decided` → `cleaned`。
+- **状态机**：轮次聚合两个候选的进度。自动候选排队执行，人工候选等待交接，具体状态与裁决条件见第 5 节。
 - **隔离原则**：
   - 所有候选 Worktree 统一建于 `<target_repo>/.alloy_worktrees/<run_id>/<blind_label>`（如 `slot_a`、`slot_b`，严格检查目标仓库干净状态或仅基于 `HEAD` 分出临时分支 `alloy/<run_id>/<slot>`）；
   - 盲评阶段前端与裁判视图**仅暴露 `Slot A` / `Slot B` 匿名标签**，隐藏真实模型名与 Runner 类型；用户做出胜负选择后才执行「揭晓（Reveal）」。
@@ -87,13 +87,13 @@ alloy/
 | --- | --- |
 | `Arena(db).create(repo_path, targets, title, prompt, test_cmd, models, *, category="通用", max_chars=32000, token_budget=8000)` | `test_cmd` 是 argv 数组，`models` 是两个候选名。随机分配到 `slot_a/slot_b`，返回公开轮次详情和候选数组。 |
 | `db.list_runs() / db.get_run(id) / db.get_candidate(id, slot)` | 分别返回轮次摘要、含候选的详情和单个候选。揭晓前身份字段和内部备注均省略，用户文案、验收输出和展示 Diff 中匹配的身份字样也会遮盖。页面可将槽位显示为 Slot A / Slot B。 |
-| `Arena(db).collect(id, slot, *, timeout=60, output_limit=65536)` | 返回公开候选快照。默认合并捕获验收输出至 64 KiB，超时结束进程组并记退出码 124，命令无法启动记 127。验收非零仍属于有效回收。两槽均已回收后轮次进入 `evaluated`。 |
+| `Arena(db).collect(id, slot, *, timeout=60, output_limit=65536)` | 返回公开候选快照。默认合并捕获验收输出至 64 KiB，超时结束进程组并记退出码 124，命令无法启动记 127。验收非零仍属于有效回收。两槽均已回收后轮次进入 `evaluated`。自动执行失败的处理见第 5 节。 |
 | `Arena(db).decide(id, winner)` | `winner` 接受 `slot_a / slot_b / tie / discard`。原子写入两条账本记录并揭晓。选中槽位时返回 `patch_path`，平局和均放弃返回 `null`。重复相同决策可以重新导出。 |
 | `Arena(db).cleanup(id)` | 删除已验证归属的临时 Worktree、分支和交接文件。返回 `cleaned`，保留采集记录、补丁和原揭晓状态。相同轮次的并发写操作会返回可重试错误。 |
 | `db.ledger_summary()` | 按 `model_name, task_category` 汇总已揭晓候选。返回 `entries, first_pass_rate, win_rate, avg_duration_ms, saved_tokens, total_tokens, est_cost_usd`。胜率分母是该组全部候选记录。 |
 
-- 存储草案的扩展字段为 `arena_runs.task_category`、`arena_candidates.first_pass_ok/retries`、`ledger_entries.saved_tokens`。`duration_ms` 现记录最后一次验收耗时，首次验收结果在重试时保留。节省量按每个候选收到的一份切片估算，取 `max(0, full_repo_tokens - sliced_tokens)`。人工交接的模型实耗与费用为 `null`。
-- `Runner.dispatch(RunnerTask) -> RunnerResult` 是适配入口。任务含内部轮次、候选、切片、数据目录及回收 argv。`alloy.runners.RUNNERS` 按类型名注册三个适配器。竞技场创建仍通过 `HandoffPack` 派发，交接文件位于 `data/handoffs/<id>/<slot>.json`，含接收模型、任务、最小上下文、目标路径、验收命令和 `collect_command / collect_argv`。
+- 存储草案的扩展字段为 `arena_runs.task_category`、`arena_candidates.first_pass_ok/retries`、`ledger_entries.saved_tokens`。人工槽位的 `duration_ms` 记录最后一次验收耗时，自动槽位的耗时口径见第 5 节，首次验收结果在重试时保留。节省量按每个候选收到的一份切片估算，取 `max(0, full_repo_tokens - sliced_tokens)`。人工交接的模型实耗与费用为 `null`。
+- `Runner.dispatch(RunnerTask) -> RunnerResult` 是适配入口。任务含内部轮次、候选、切片、数据目录及回收 argv。`alloy.runners.RUNNERS` 按类型名注册三个适配器。竞技场按随机分槽后的完整配置选择适配器。人工交接文件位于 `data/handoffs/<id>/<slot>.json`，含接收模型、任务、最小上下文、目标路径、验收命令和 `collect_command / collect_argv`。
 - `CodexCliRunner` 支持在指定目录调用 `exec(prompt, cwd, model=..., reasoning_effort=...)` 或 `review(cwd, prompt=..., model=..., reasoning_effort=...)`。执行模式使用 Worktree 写入沙箱，审阅模式默认检查未提交改动。自定义提示通过 stdin 传递。超时默认 300 秒，stdout 和 stderr 各默认保留 64 KiB，超时结束进程组并返回 124，无法启动返回 127。
 - `OllamaHttpRunner.generate(prompt, model, stream=False)` 向回环接口请求建议，结果写入 `stdout`。流式可选 `on_chunk` 回调并通过最终记录读取用量。`prompt_eval_count` 和 `eval_count` 对应输入与输出 Token，`total_duration` 由纳秒折算为毫秒。Ollama 未报告耗时时使用本地计时。建议文本由调用方消费。
 - 自动派发成功时 `RunnerResult.status` 为 `running`，等待调用方执行验收。失败时返回 `created`、退出码和固定诊断。结果含 `duration_ms`、`exit_code`、`stdout`、`stderr`、`timed_out`、`truncated`。缺失的用量和费用取 `None`。
@@ -136,3 +136,66 @@ alloy ledger summary
 alloy arena cleanup "$rid"
 git -C "$repo" status --short
 ```
+
+## 5. 多 Runner 异步派发与前端契约
+
+### 创建与查询
+
+`Arena(db).create(..., models=None, *, slot_specs=None, ...)` 接受两个 `SlotSpec` 或两个同结构字典。`models=["甲", "乙"]` 继续创建双人工交接轮次。每次创建只能选择一种输入。随机洗牌以整份配置为单位，返回数组按匿名槽位排序。
+
+`POST /api/arena/runs` 沿用原任务字段，支持以下 JSON。浏览器从本机控制台同源发送，使用 `Content-Type: application/json`。收到 201 时两个 Worktree 和共享切片已准备好，自动任务已入队。
+
+```json
+{
+  "repo_path": "/path/to/repo",
+  "targets": ["calc.py:add"],
+  "title": "修复加法",
+  "prompt": "使 add(2, 3) 返回 5",
+  "test_cmd": ["python3", "-m", "unittest"],
+  "slot_specs": [
+    {"runner_type": "codex_cli", "model_name": "gpt-6.2-sol", "reasoning_effort": "medium"},
+    {"runner_type": "handoff_pack", "model_name": "gemini-4-carbon"}
+  ]
+}
+```
+
+`reasoning_effort` 可省略，接受 `minimal / low / medium / high / xhigh`。Codex 将此参数传给 CLI；人工交接包记录给执行者；Ollama 保留槽位配置，其生成请求使用模型默认推理设置。CLI 支持含冒号的模型标签，例如 `--slot-spec ollama_http:qwen3.5:9b`。
+
+```sh
+python3 alloy_cli.py arena create --repo . --target calc.py:add --title 修复加法 \
+  --prompt '使 add(2, 3) 返回 5' --test-cmd 'python3 -m unittest' \
+  --slot-spec codex_cli:gpt-6.2-sol:medium --slot-spec handoff_pack:gemini-4-carbon
+python3 alloy_cli.py arena status "$run_id"
+```
+
+旧写法 `--model 甲 --model 乙` 与 `--models 甲 乙` 均可用。前端轮询 `GET /api/arena/runs/{id}`，以本次响应中的两个 `candidates[].status` 渲染各槽位。轮次和槽位在同一 SQLite 读快照中查询。
+
+### 状态与按钮
+
+| 槽位状态 | 已发生的操作 | 前端动作 |
+| --- | --- | --- |
+| `queued` / `executing` | 等待执行名额，或正在调用模型、采集 Diff、执行自动验收 | 显示进度，禁用该槽手动回收 |
+| `awaiting_handoff` | 人工包已生成，或本地建议已经写入 Markdown | 执行人员在本槽 Worktree 完成或应用修改后点回收 |
+| `evaluated` | 已采集 Diff 与验收结果 | 展示 `test_exit_code`、验收摘要和 Diff；非零退出码代表此次验收未通过 |
+| `failed` | 模型退出非零、超时、取消，或执行/采集异常 | 展示 `error_message`；该槽不可选为胜者 |
+| `decided` / `cleaned` | 已裁决或已清理 | 按 `revealed` 判断是否可展示身份；清理本身不会揭晓 |
+
+轮次同时有自动和人工槽时，仍在派发的自动槽使 `run.status` 为 `running`，另一槽可独立回收。自动工作结束后，有待人工回收的槽则为 `awaiting_handoff`；其余槽均结束后，只要有执行失败就是 `failed`，全部完成验收则为 `evaluated`。这两个终态允许平局或均放弃，也可以选已验收的槽。清理期间可能读到 `cancelling`。
+
+### 候选字段
+
+| 字段 | 内容与可见性 |
+| --- | --- |
+| `execution_summary`、`error_message` | 公共状态摘要、固定中文诊断。揭晓前隐藏身份关键词；原始异常文本不会进入公共摘要。 |
+| `runner_exit_code`、`test_exit_code` | 模型执行与验收分别记录，尚无结果时为 `null`。 |
+| `runner_duration_ms`、`test_duration_ms` | 模型执行与最近一次验收耗时。兼容字段 `duration_ms` 优先保留 Runner 实测耗时，缺失时在验收后取验收耗时。 |
+| `input_tokens`、`output_tokens`、`runner_truncated` | 透传适配器实际报告的用量，未知为 `null`。布尔标记说明 Runner 是否截断了输出，尤其适用于人工审阅建议。 |
+| `artifact_path`、`pack_path` | Ollama 建议位于 `data/outputs/<run_id>/<slot>.md`，缺失为 `null`。HTTP 的 `pack_path` 继续指向人工交接 JSON。建议文件供执行者查看与应用，服务不会把建议写入候选源码。 |
+| `model_name`、`runner_type`、`reasoning_effort`、`runner_stdout`、`runner_stderr`、`notes` | 揭晓前从候选对象中省略；揭晓后可读取配置和适配器保留的原始执行报告。 |
+
+### 生命周期与恢复
+
+- 每个数据目录使用同一个 `alloy.db` 和后台执行器租约。CLI 与 HTTP 提交的轮次共享两个线程名额。后台进程独立于发起创建的 CLI，队列排空后退出。持久状态更新使用线程自己的 SQLite 连接和短事务。
+- `Arena.cancel(id)` 取消单轮自动任务并保留 Worktree。`Arena.cleanup(id)` 先发出停止请求，等待槽位释放后再删除受控 Worktree 和临时分支。取消会中断正在执行的子进程组或阻塞的本地 HTTP 读取。等待释放超时时可重复清理。
+- HTTP 服务优雅关闭时取消本服务创建且仍在执行的轮次。独立调度进程收到 SIGINT/SIGTERM 时停止领新任务并终止活动任务。如果调度进程异常中断，重新查询活跃轮次状态或提交新任务会唤醒执行器。遗留的 `executing` 槽位记为中断失败，避免重复执行可能已计费的调用；已入队且未领取的任务继续派发。
+- 打开已有数据库时在初始化锁内检查实际列名，用事务性 `ALTER TABLE ADD COLUMN` 补齐缺失字段。旧补丁、账本、主键和外键保留。

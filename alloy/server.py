@@ -379,8 +379,31 @@ class AlloyHTTPServer(ThreadingHTTPServer):
         self.db_path = self.data_dir / "alloy.db"
         self.web_dir = Path(web_dir).resolve()
         self._probe_fn = health_probe or default_probe_runners
+        self._dispatch_lock = threading.Lock()
+        self._closing = False
+        self._owned_runs = set()
         self._health_lock = threading.Lock()
         self._health_cache: tuple[float, dict[str, Any]] | None = None
+
+    def create_run(self, db, *args, **kwargs):
+        with self._dispatch_lock:
+            if self._closing:
+                raise ApiError(HTTPStatus.SERVICE_UNAVAILABLE, "stopping", "服务正在停止")
+            result = Arena(db).create(*args, **kwargs)
+            if result["status"] == "running":
+                self._owned_runs.add(result["id"])
+            return result
+
+    def server_close(self):
+        super().server_close()
+        with self._dispatch_lock:
+            self._closing = True
+            issued, self._owned_runs = self._owned_runs, set()
+        if issued:
+            with Storage(self.db_path) as db:
+                for rid in issued:
+                    if db.conn.execute("SELECT 1 FROM arena_runs WHERE id=? AND status='running'", (rid,)).fetchone():
+                        Arena(db).cancel(rid)
 
     def probe_runners(self, *, force: bool = False) -> dict[str, Any]:
         with self._health_lock:
@@ -609,20 +632,28 @@ class AlloyRequestHandler(BaseHTTPRequestHandler):
                 if "test_cmd" not in body:
                     raise ApiError(HTTPStatus.BAD_REQUEST, "bad_request", "缺少必填字段：验收命令")
                 test_cmd = _parse_test_cmd(body["test_cmd"])
-                models = _require_str_list(body, "models", label="候选模型")
-                if len(models) != 2:
-                    raise ApiError(HTTPStatus.BAD_REQUEST, "bad_request", "盲评任务必须提供恰好两个候选模型名称")
+                models = _require_str_list(body, "models", label="候选模型") if "models" in body else None
+                specs = body.get("slot_specs")
+                if specs is not None:
+                    port = self.server.server_port
+                    local_hosts = {f"{self.server.server_address[0]}:{port}", f"localhost:{port}"}
+                    host_header = self.headers.get("Host", "").lower()
+                    origin = self.headers.get("Origin")
+                    if host_header not in local_hosts or (origin is not None and origin != f"http://{host_header}"):
+                        raise ApiError(HTTPStatus.FORBIDDEN, "invalid_origin", "派发仅接受本机同源请求")
+                    if self.headers.get_content_type() != "application/json":
+                        raise ApiError(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "invalid_type", "槽位配置需要 JSON 请求")
                 category = _require_str(body, "category", "task_category", label="任务类别", default="通用")
                 max_chars = _require_int(body, "max_chars", label="字符预算", default=32000, minimum=1, maximum=500000)
                 token_budget = _require_int(body, "token_budget", label="Token 预算", default=8000, minimum=1, maximum=125000)
                 with Storage(self.server.db_path) as db:
-                    created = Arena(db).create(
+                    created = self.server.create_run(db,
                         repo_path,
                         targets,
                         title,
                         prompt,
                         test_cmd,
-                        models,
+                        models, slot_specs=specs,
                         category=category,
                         max_chars=max_chars,
                         token_budget=token_budget,
@@ -638,7 +669,7 @@ class AlloyRequestHandler(BaseHTTPRequestHandler):
                 raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method_not_allowed", "仅支持 GET /api/arena/runs/{run_id}")
             run_id = run_match.group(1)
             with Storage(self.server.db_path) as db:
-                detail = _enrich_run_detail(db, db.get_run(run_id))
+                detail = _enrich_run_detail(db, Arena(db).status(run_id))
             self._send_json(HTTPStatus.OK, detail)
             return
 

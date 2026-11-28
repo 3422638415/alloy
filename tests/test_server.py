@@ -326,3 +326,42 @@ class ServerIntegrationTests(RepositoryTest):
             if proc.poll() is None:
                 proc.kill()
                 proc.wait(timeout=3)
+
+    def test_slot_specs_poll_and_server_shutdown_cancels_its_run(self):
+        from alloy.dispatcher import Dispatcher
+        from alloy.runners.base import RunnerResult
+        from alloy.storage import Storage
+
+        started = threading.Event()
+        def slow(_, task):
+            started.set()
+            task.cancel_event.wait(8)
+            return RunnerResult("running", exit_code=0)
+        payload = {"repo_path": str(self.repo), "targets": ["calc.py"], "title": "模型甲对比",
+                   "prompt": "Codex CLI medium", "test_cmd": ["true"],
+                   "slot_specs": [{"runner_type":"codex_cli", "model_name":"模型甲", "reasoning_effort":"medium"},
+                                  {"runner_type":"handoff_pack", "model_name":"模型乙"}]}
+        with patch("alloy.arena.start_worker"), patch("alloy.runners.CodexCliRunner.dispatch", slow):
+            code, result, _ = self.request("POST", "/api/arena/runs", payload)
+            self.assertEqual(code, 201)
+            rid = result["id"]
+            dispatcher = Dispatcher(self.data/"alloy.db")
+            worker = threading.Thread(target=dispatcher.drain)
+            worker.start()
+            try:
+                self.assertTrue(started.wait(4))
+                code, result, _ = self.request("GET", f"/api/arena/runs/{rid}")
+                self.assertEqual(code, 200)
+                text = json.dumps(result, ensure_ascii=False).lower()
+                for identity in ("runner_type","model_name","reasoning_effort","模型甲","模型乙","codex","medium"):
+                    self.assertNotIn(identity, text)
+                self.httpd.shutdown()
+                self.httpd.server_close()
+                worker.join(2)
+                self.assertFalse(worker.is_alive())
+                with Storage(self.data/"alloy.db") as db:
+                    self.assertEqual({c["status"] for c in db.get_run(rid)["candidates"]},
+                                     {"failed","awaiting_handoff"})
+            finally:
+                dispatcher.stop()
+                worker.join(4)

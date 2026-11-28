@@ -9,9 +9,10 @@ import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 
-from .models import ArenaRun, CandidateSlot, LedgerEntry, SliceRequest
+from .dispatcher import slot_lease, start_worker
+from .models import ArenaRun, CandidateSlot, LedgerEntry, SliceRequest, SlotSpec
 from .runners.base import RunnerTask
-from .runners.handoff_pack import HandoffPack
+from .runners import RUNNERS
 from .slicer import build_slice
 from .storage import Storage
 from .worktree import Worktrees
@@ -37,18 +38,26 @@ class Arena:
                 raise ValueError("此轮正在执行其他操作，请稍后重试") from exc
             yield
 
-    def create(self, repo_path, targets, title, prompt, test_cmd, models, *,
+    def create(self, repo_path, targets, title, prompt, test_cmd, models=None, *, slot_specs=None,
                category="通用", max_chars=32000, token_budget=8000):
-        if len(models) != 2 or not all(m.strip() for m in models):
-            raise ValueError("请提供两个候选模型名称")
+        if (models is None) == (slot_specs is None):
+            raise ValueError("请选择模型列表或槽位配置中的一种")
+        values = models if models is not None else slot_specs
+        if not isinstance(values, (tuple, list)) or len(values) != 2:
+            raise ValueError("必须提供恰好两个候选")
+        try:
+            specs = ([SlotSpec("handoff_pack", m) for m in values] if models is not None else
+                     [v if isinstance(v, SlotSpec) else SlotSpec(**v) for v in values])
+        except TypeError:
+            raise ValueError("槽位配置字段无效") from None
         if isinstance(test_cmd, str) or not test_cmd or not all(isinstance(a, str) for a in test_cmd):
             raise ValueError("验收命令必须是非空 argv 数组")
         trees = Worktrees(repo_path)
         run = ArenaRun(str(trees.root), trees.head(), title, prompt, list(test_cmd), task_category=category)
-        names = list(models)
-        random.SystemRandom().shuffle(names)
-        candidates = [CandidateSlot(run.id, slot, "handoff_pack", name, trees.branch(run.id, slot),
-                                    str(trees.path(run.id, slot))) for slot, name in zip(SLOTS, names)]
+        random.SystemRandom().shuffle(specs)
+        candidates = [CandidateSlot(run.id, slot, spec.runner_type, spec.model_name, trees.branch(run.id, slot),
+                                    str(trees.path(run.id, slot)), reasoning_effort=spec.reasoning_effort)
+                      for slot, spec in zip(SLOTS, specs)]
         # 先取得锁再公布轮次，使其他进程无法清理正在创建的工作区。
         with self._lock(run.id):
             with self.db.transaction():
@@ -74,20 +83,26 @@ class Arena:
                 run.slice_id = pack.id
                 cli = Path(__file__).resolve().parents[1] / "alloy_cli.py"
                 for candidate in candidates:
+                    if candidate.runner_type != "handoff_pack":
+                        candidate.status = "queued"
+                        continue
                     argv = [sys.executable, str(cli), "--data-dir", str(self.data),
                             "arena", "collect", run.id, candidate.slot_label]
-                    result = HandoffPack().dispatch(RunnerTask(run, candidate, pack, self.data, argv))
+                    result = RUNNERS[candidate.runner_type]().dispatch(RunnerTask(run, candidate, pack, self.data, argv))
                     candidate.status = result.status
                     candidate.input_tokens = result.input_tokens
                     candidate.output_tokens = result.output_tokens
                     candidate.est_cost_usd = result.est_cost_usd
                     candidate.notes = result.notes
-                run.status = "awaiting_handoff"
+                auto = any(c.status == "queued" for c in candidates)
+                run.status = "running" if auto else "awaiting_handoff"
                 with self.db.transaction():
                     self.db.save_slice(pack)
                     self.db.save_run(run)
                     for candidate in candidates:
                         self.db.save_candidate(candidate)
+                if auto:
+                    start_worker(self.db.path)
             except Exception:
                 self._cleanup(run.id)
                 raise
@@ -96,7 +111,9 @@ class Arena:
     def collect(self, run_id, slot, *, timeout=60, output_limit=65536):
         with self._lock(run_id):
             run = self.db._run(run_id)
-            if run["status"] not in ("awaiting_handoff", "evaluated"):
+            state = self.db._one("SELECT status FROM arena_candidates WHERE run_id=? AND slot_label=?",
+                                 run_id, slot)["status"]
+            if run["status"] in ("decided", "cleaned", "cancelling") or state not in ("awaiting_handoff", "evaluated"):
                 raise ValueError("当前轮次状态不允许回收")
             trees = Worktrees(run["repo_path"])
             result = trees.collect(run_id, slot, run["base_commit"], run["test_cmd"],
@@ -129,8 +146,10 @@ class Arena:
             if run["revealed"]:
                 if run["winner_slot"] != winner:
                     raise ValueError("本轮已经揭晓，不能更改胜者")
-            elif run["status"] != "evaluated":
+            elif run["status"] not in ("evaluated", "failed"):
                 raise ValueError("请先回收并验收全部候选")
+            if not run["revealed"] and winner in SLOTS and self.db.get_candidate(run_id, winner)["status"] != "evaluated":
+                raise ValueError("执行失败的槽位不能作为胜者")
             with self.db.transaction():
                 if not run["revealed"]:
                     self._write_verdict(run, winner)
@@ -163,12 +182,33 @@ class Arena:
         if run["status"] == "cleaned":
             return
         trees = Worktrees(run["repo_path"])
+        self.db.conn.execute("UPDATE arena_runs SET status='cancelling' WHERE id=?", (run_id,))
         for slot in SLOTS:
-            trees.cleanup(run_id, slot)
+            with slot_lease(self.db.path, run_id, slot):
+                trees.cleanup(run_id, slot)
             (self.data / "handoffs" / run_id / f"{slot}.json").unlink(missing_ok=True)
         with self.db.transaction():
             self.db.conn.execute("UPDATE arena_runs SET status='cleaned' WHERE id=?", (run_id,))
             self.db.conn.execute("UPDATE arena_candidates SET status='cleaned' WHERE run_id=?", (run_id,))
+
+    def status(self, run_id):
+        detail = self.db.get_run(run_id)
+        if detail["status"] == "running" and any(c["status"] in ("queued", "executing") for c in detail["candidates"]):
+            start_worker(self.db.path)
+        return detail
+
+    def cancel(self, run_id):
+        """停止单轮自动任务，保留工作区及已经生成的结果。"""
+        with self.db.transaction():
+            run = self.db._run(run_id)
+            if run["status"] == "running":
+                self.db.conn.execute("UPDATE arena_candidates SET status='failed',error_message='执行已取消' "
+                                     "WHERE run_id=? AND status IN ('queued','executing')", (run_id,))
+                self.db.refresh_status(run_id)
+        for slot in SLOTS:
+            with slot_lease(self.db.path, run_id, slot):
+                pass
+        return self.db.get_run(run_id)
 
     def cleanup(self, run_id):
         with self._lock(run_id):
