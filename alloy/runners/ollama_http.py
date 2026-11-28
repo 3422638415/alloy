@@ -139,7 +139,21 @@ class OllamaHttpRunner(Runner):
         }
 
     def dispatch(self, task: RunnerTask) -> RunnerResult:
-        return self.generate(task.model_prompt(), task.candidate.model_name)
+        effort = (task.candidate.reasoning_effort or "").strip().lower()
+        if effort in ("high", "xhigh"):
+            think, num_predict, num_ctx = True, 4096, 16384
+        elif effort == "medium":
+            think, num_predict, num_ctx = True, 2560, 12288
+        else:
+            # 默认与 low 强度关闭长思考并限制生成长度，避免无风扇 16GB 本机陷入 300s 思考超时
+            think, num_predict, num_ctx = False, 1536, 8192
+        return self.generate(
+            task.model_prompt(),
+            task.candidate.model_name,
+            think=think,
+            num_predict=num_predict,
+            num_ctx=num_ctx,
+        )
 
     def generate_bounded(self, prompt, model, *, context_limit, output_limit, reasoning_effort=None):
         """流水线只向具有本地权重的模型发送一次有界 JSON 生成请求。"""
@@ -157,12 +171,25 @@ class OllamaHttpRunner(Runner):
         return self._generate(prompt, model, False, None, options)
 
     def generate(self, prompt: str, model: str, *, stream: bool = False,
-                 on_chunk: Callable[[str], None] | None = None) -> RunnerResult:
+                 on_chunk: Callable[[str], None] | None = None,
+                 think: bool | str | None = None,
+                 num_predict: int | None = None,
+                 num_ctx: int | None = None) -> RunnerResult:
         """返回建议文本。流式回调接收实际保留的每段文本。"""
         if on_chunk is not None and not stream:
             raise ValueError("on_chunk 仅适用于流式生成")
 
-        return self._generate(prompt, model, stream, on_chunk, {})
+        extra: dict = {}
+        opts: dict = {}
+        if num_predict is not None:
+            opts["num_predict"] = num_predict
+        if num_ctx is not None:
+            opts["num_ctx"] = num_ctx
+        if opts:
+            extra["options"] = opts
+        if think is not None:
+            extra["think"] = think
+        return self._generate(prompt, model, stream, on_chunk, extra)
 
     def _generate(self, prompt, model, stream, on_chunk, options):
         body = json.dumps({"prompt": prompt, "model": model, "stream": stream, **options}).encode("utf-8")

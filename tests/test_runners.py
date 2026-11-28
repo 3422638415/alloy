@@ -190,6 +190,29 @@ class OllamaTests(unittest.TestCase):
         self.assertEqual((result.status, result.exit_code, result.stdout), ("running", 0, "return a + b"))
         self.assertEqual((result.input_tokens, result.output_tokens, result.duration_ms), (18, 7, 126))
         self.assertIsNone(result.est_cost_usd)
+        self.assertIs(payload["think"], False)
+        self.assertEqual(payload["options"], {"num_predict": 1536, "num_ctx": 8192})
+
+    def test_dispatch_bounds_thinking_and_output_by_reasoning_effort(self):
+        cases = (
+            (None, False, 1536, 8192),
+            ("low", False, 1536, 8192),
+            ("medium", True, 2560, 12288),
+            ("high", True, 4096, 16384),
+        )
+        for effort, expected_think, expected_predict, expected_ctx in cases:
+            with self.subTest(effort=effort):
+                self.opener.open.return_value = reply({
+                    "response": "ok", "done": True, "prompt_eval_count": 5,
+                    "eval_count": 2, "total_duration": 10_000_000,
+                })
+                sample = task("ollama_http", "qwen3.5:9b")
+                sample.candidate.reasoning_effort = effort
+                result = self.runner().dispatch(sample)
+                self.assertEqual(result.exit_code, 0)
+                payload = json.loads(self.opener.open.call_args.args[0].data)
+                self.assertIs(payload["think"], expected_think)
+                self.assertEqual(payload["options"], {"num_predict": expected_predict, "num_ctx": expected_ctx})
 
     def test_stream_reads_chunks_and_final_metrics(self):
         response = reply({"response": "修", "done": False}, {"response": "复！", "done": False},
