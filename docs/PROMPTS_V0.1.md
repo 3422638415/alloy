@@ -7,7 +7,7 @@
 ## Prompt A：发给 GPT-6.2 Astra（Codex）— 构建 v0.1 核心内核、AST 切片与盲评隔离引擎
 
 ```text
-你是 Alloy 项目的核心后端架构师，请在本机仓库 `/Users/dream/Projects/alloy` 中实现 Alloy v0.1 的核心引擎与单元测试。
+你是 Alloy 项目的核心后端架构师，请在本机仓库 `~/Projects/alloy` 中实现 Alloy v0.1 的核心引擎与单元测试。
 
 【背景与当前环境】
 - 设备：MacBook Air M4（macOS ARM64，16GB 统一内存，无风扇）。
@@ -55,7 +55,7 @@
 ## Prompt B：发给 Gemini 4 Carbon（Antigravity）— 构建 v0.1 高质感本地 Web 控制台与端到端联调
 
 ```text
-你是 Alloy 项目的全栈架构师与交互体验负责人，请在本机仓库 `/Users/dream/Projects/alloy` 中构建 Alloy v0.1 的本地 HTTP API 与高质感 Web 控制台，并完成端到端实测验收。
+你是 Alloy 项目的全栈架构师与交互体验负责人，请在本机仓库 `~/Projects/alloy` 中构建 Alloy v0.1 的本地 HTTP API 与高质感 Web 控制台，并完成端到端实测验收。
 
 【背景与当前环境】
 - 设备：MacBook Air M4（macOS ARM64，16GB 统一内存）。
@@ -94,7 +94,7 @@
 ## Prompt C：发给 GPT-6.2 Sol（Codex）— 实现 `codex_cli` 与 `ollama_http` 执行适配器及回归测试
 
 ```text
-你是 Alloy 项目的集成与测试工程师，请在本机仓库 `/Users/dream/Projects/alloy` 中实现自动化模型执行适配器（Runner）与完整 Mock 测试套件。
+你是 Alloy 项目的集成与测试工程师，请在本机仓库 `~/Projects/alloy` 中实现自动化模型执行适配器（Runner）与完整 Mock 测试套件。
 
 【背景与当前环境】
 - 设备：MacBook Air M4（macOS ARM64，16GB 统一内存，无风扇）。

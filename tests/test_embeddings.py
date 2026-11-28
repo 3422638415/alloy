@@ -145,9 +145,10 @@ class EmbeddingAndHybridTests(RepositoryTest):
 
     def test_sha256_incremental_cache_zero_repeat_http_and_sensitive_scrubbing(self):
         runner = _FakeSemanticRunner()
+        fake_embed_key = "sk-" + "1234567890abcdefghijklmnop"
         with Storage(self.data / "alloy.db") as db:
             texts = [
-                "校验 oauth 登录会话，禁止输出 sk-1234567890abcdefghijklmnop",
+                f"校验 oauth 登录会话，禁止输出 {fake_embed_key}",
                 "读取 ~/.gemini/USER_CONTEXT.md 路径测试缓存安全",
             ]
             first = embed_texts(db, texts, runner=runner, repo_path=self.repo)
@@ -157,7 +158,7 @@ class EmbeddingAndHybridTests(RepositoryTest):
             self.assertEqual(len(runner.calls), 1)
             # 确认发给嵌入器的文本已脱敏密钥与隐私路径
             sent_joined = "\n".join(runner.calls[0])
-            self.assertNotIn("sk-1234567890abcdefghijklmnop", sent_joined)
+            self.assertNotIn(fake_embed_key, sent_joined)
             self.assertNotIn("USER_CONTEXT.md", sent_joined)
 
             # 二次请求相同文本：100% 命中 SQLite 缓存，零 HTTP 请求

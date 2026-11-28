@@ -104,18 +104,23 @@ class MemoryTests(RepositoryTest):
 
     def test_sensitive_redaction_and_privacy_path_blocking(self):
         fake_env_secret = "SuperSecretEnvValue_99887766"
+        fake_proj_key = "sk-" + "proj-ABCDEF1234567890XYZ"
+        fake_api_key = "sk-" + "1234567890abcdefghijklmnop"
+        fake_gh_token = "ghp_" + "1234567890abcdefghijklmnopqrstuv"
+        fake_commit_key = "sk-" + "test-secret99999999"
+        fake_short_key = "sk-" + "1234567890abcdef"
         self.write(
             "config.py",
-            "# 修复加载配置时避免将 sk-proj-ABCDEF1234567890XYZ 写入日志\n"
-            'API_KEY = "sk-1234567890abcdefghijklmnop"\n'
-            'GITHUB_TOKEN = "ghp_1234567890abcdefghijklmnopqrstuv"\n'
+            f"# 修复加载配置时避免将 {fake_proj_key} 写入日志\n"
+            f'API_KEY = "{fake_api_key}"\n'
+            f'GITHUB_TOKEN = "{fake_gh_token}"\n'
             f'RUNTIME = "{fake_env_secret}"\n'
             'PRIVATE_NOTE = "/Users/alice/.gemini/USER_CONTEXT.md"\n'
             'SSH_FILE = "/Users/alice/.ssh/id_rsa"\n'
             "def load_config():\n"
             "    return True\n",
         )
-        self.commit("修复配置模块避免泄漏 /Users/alice/.gemini/USER_CONTEXT.md 与 OPENAI_API_KEY=sk-test-secret99999999")
+        self.commit(f"修复配置模块避免泄漏 /Users/alice/.gemini/USER_CONTEXT.md 与 OPENAI_API_KEY={fake_commit_key}")
 
         with patch.dict(os.environ, {"ALLOY_TEST_API_SECRET": fake_env_secret}):
             with Storage(self.data / "alloy.db") as db:
@@ -125,10 +130,10 @@ class MemoryTests(RepositoryTest):
                 exported = store.export(self.repo)["markdown"]
                 dumped = json.dumps(result["facts"], ensure_ascii=False) + "\n" + exported
                 for forbidden in (
-                    "sk-proj-ABCDEF1234567890XYZ",
-                    "sk-1234567890abcdefghijklmnop",
-                    "ghp_1234567890abcdefghijklmnopqrstuv",
-                    "sk-test-secret99999999",
+                    fake_proj_key,
+                    fake_api_key,
+                    fake_gh_token,
+                    fake_commit_key,
                     fake_env_secret,
                     "USER_CONTEXT.md",
                     "/Users/alice/.ssh/id_rsa",
@@ -137,9 +142,9 @@ class MemoryTests(RepositoryTest):
 
                 # 显式写入含密钥键或纯密钥摘要必须直接拦截
                 with self.assertRaises(ValueError):
-                    store.save_fact(self.repo, "pitfall", "key:sk-1234567890abcdef", "普通摘要")
+                    store.save_fact(self.repo, "pitfall", f"key:{fake_short_key}", "普通摘要")
                 with self.assertRaises(ValueError):
-                    store.save_fact(self.repo, "pitfall", "pitfall:env", "OPENAI_API_KEY=sk-1234567890abcdef")
+                    store.save_fact(self.repo, "pitfall", "pitfall:env", f"OPENAI_API_KEY={fake_short_key}")
 
                 # 仓内绝对路径归一化为相对路径，仓外路径替换为脱敏占位符
                 norm_in, hit_in = sanitize_fact_text(f"修改 {self.repo}/config.py 模块", self.repo)
@@ -205,6 +210,7 @@ class MemoryTests(RepositoryTest):
                 pipe.cleanup(pid)
 
             # 3. 可选本地 Ollama 增强（含二次密钥脱敏与故障回退）
+            fake_ollama_key = "sk-" + "1234567890abcdef1234"
             with patch(
                 "alloy.memory.OllamaHttpRunner.generate_bounded",
                 return_value=RunnerResult(
@@ -214,7 +220,7 @@ class MemoryTests(RepositoryTest):
                             {
                                 "category": "decision",
                                 "key": "decision:ollama-summary",
-                                "summary": "保留主模块返回整型契约，过滤 sk-1234567890abcdef1234。",
+                                "summary": f"保留主模块返回整型契约，过滤 {fake_ollama_key}。",
                                 "confidence": 0.91,
                             }
                         ]
@@ -225,7 +231,7 @@ class MemoryTests(RepositoryTest):
                 self.assertTrue(enhanced["ollama_used"])
                 found = [f for f in enhanced["facts"] if f["key"] == "decision:ollama-summary"]
                 self.assertEqual(len(found), 1)
-                self.assertNotIn("sk-1234567890abcdef1234", found[0]["summary"])
+                self.assertNotIn(fake_ollama_key, found[0]["summary"])
                 self.assertIn("[已脱敏密钥]", found[0]["summary"])
 
             # Ollama 不可用时优雅降级，保留规则提炼结果并记录 warnings

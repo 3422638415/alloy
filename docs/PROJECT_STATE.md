@@ -5,7 +5,7 @@
 ## 1. 当前版本与 Git 状态
 - 当前版本：**`v1.0.0` 正式封版（全链路闭环已合龙至 `main`）**
 - 主干分支：`main`（`v0.1.0` → `v0.2.0` → `v0.3.0` → `feat/v1.0-router-chaos` + `feat/v1.0-release`，标记 `v1.0.0`）
-- 项目路径：`/Users/dream/Projects/alloy`（`git worktree list` 仅保留主工作区）
+- 项目路径：`~/Projects/alloy`（`git worktree list` 仅保留主工作区）
 
 ## 2. 已完成里程碑（v0.1.0 → v1.0.0 全闭环）
 - **本机环境与零依赖基线**：适配 MacBook Air M4（Apple Silicon ARM64，16GB 统一内存，无风扇），后端纯 Python 3 标准库（实测 3.15.2 + SQLite WAL 3.54.0），前端零构建原生 ES6 + CSS + 内联 SVG（100% 离线零外网 CDN），提供 `./start.command` 一键启动。

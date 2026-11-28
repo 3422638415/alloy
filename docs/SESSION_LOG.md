@@ -3,7 +3,7 @@
 ## 2026-11-27 — 项目初始化（v0.0）
 - **任务目标**：正式立项「跨模型 Agent 编排、盲评与省 Token 调度中枢」，定名 **Alloy**，建立项目骨架、架构契约与双模型起步提示词。
 - **实际修改**：
-  - 创建项目目录 `/Users/dream/Projects/alloy`（原初始化于 `.gemini/antigravity/scratch/alloy`，已迁移至常规项目目录）
+  - 创建项目目录 `~/Projects/alloy`（原初始化于 `.gemini/antigravity/scratch/alloy`，已迁移至常规项目目录）
   - 编写 `README.md`、`AGENTS.md`、`.gitignore`
   - 编写 `docs/ARCHITECTURE.md`、`docs/PROJECT_STATE.md`、`docs/SESSION_LOG.md`、`docs/PROMPTS_V0.1.md`
   - 初始化 Git 仓库并完成首次提交
@@ -744,7 +744,7 @@ OK
     2. `alloy/runners/ollama_http.py`：合并保留维度边界、`OverflowError` 捕获、有限浮点数校验与全零向量拦截；
     3. `alloy/worktree.py`：在合并后全量联调中定位并修复 macOS Git（`NO_NSEC=1`）下 `shutil.copyfile` 重置临时索引副本 `mtime` 导致同秒等长文件修改偶发触发 racy-git 漏检的问题，统一升级为 `shutil.copy2` 并在三方回滚时还原原索引纳秒时间戳；
     4. `docs/ARCHITECTURE.md` & `docs/SESSION_LOG.md`：完整保留第 8、9 节全部接口契约与历史实测记录；
-  - 合并验证通过后执行 `git worktree remove /Users/dream/Projects/alloy-v1-router`，确认 `git worktree list` 仅剩主目录 `/Users/dream/Projects/alloy`。
+  - 合并验证通过后执行 `git worktree remove ~/Projects/alloy-v1-router`，确认 `git worktree list` 仅剩主目录 `~/Projects/alloy`。
 - **HTTP API 挂载与生命周期加固（`alloy/server.py`）**：
   - 按 `docs/ARCHITECTURE.md` 第 9.3 节新增 `GET /api/ledger/recommend`（支持 `category` 与 `bias=balanced|quality|speed|low_cost`，非法 `bias` 返回 `400`，无候选仍返回 `200`）；冷启动未建库时使用 `nullcontext(None)` 严格零创建数据库文件，已有库时以 `Storage(..., readonly=True)` 只读打开并复用 `probe_runners(force=False)` 快照；
   - `/api/health` 版本号升级至 `1.0.0` 并同步改用只读连接读取嵌入缓存统计；修复 `AlloyHTTPServer.__init__` 端口占用异常早退时 `server_close()` 属性初始化顺序。
