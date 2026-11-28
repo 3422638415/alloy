@@ -3,8 +3,9 @@
 更新时间：2026-11-28
 
 ## 1. 当前版本与 Git 状态
-- 当前版本：**`v0.1.0`（正式封版就绪）**
-- 主干分支：`main`（已完成核心引擎、自动 Runner、异步调度器、本地 HTTP API、高质感 Web 控制台合龙与跨模型安全终审）
+- 当前版本：**`v0.2` 第二阶段开发完成（后端引擎与 CLI 闭环）**
+- 主干分支：`main`（已通过 `--ff-only` 合龙 `feat/v0.2-dag-engine` 至 `065227c`）
+- 当前功能分支：`feat/v0.2-memory-slicer`（跨会话记忆压缩器、多语言轻量切片、胜者补丁安全三方应用）
 - 项目路径：`/Users/dream/Projects/alloy`
 
 ## 2. 已完成里程碑（v0.1.0 全闭环）
@@ -32,8 +33,18 @@
   2. **跨会话项目记忆压缩器（`alloy memory`）**：从胜者补丁与验收摘要增量提炼结构化项目事实；
   3. **多语言静态切片扩展**与胜者补丁一键安全三方合并（`git apply --3way`）。
 
-### 第一阶段交付（feat/v0.2-dag-engine）
+### 第一阶段交付（feat/v0.2-dag-engine，已合龙至 main `065227c`）
 
 基于 `v0.1.0` / `3f5879e`。流水线已支持声明式条件 DAG、五个预算字段、逐步持久化、受控回退、人工交接恢复和 CLI 生命周期。内置本地 Ollama 生成与只读审查共用 v0.1 的两线程调度器。严格预算下，当前 Codex CLI 节点在外部调用前熔断。既有竞技场的 Codex 行为沿用 v0.1 契约。
 
-Carbon 可直接对接 `Pipeline(db)`。字段、状态与费率口径见[架构契约第 6 节](ARCHITECTURE.md#6-v02-第一阶段流水线契约)，78 项回归测试的完整输出见[会话日志](SESSION_LOG.md)。HTTP 路由与可视化 DAG 面板属于后续阶段。
+Carbon 可直接对接 `Pipeline(db)`。字段、状态与费率口径见[架构契约第 6 节](ARCHITECTURE.md#6-v02-第一阶段流水线契约)。
+
+### 第二阶段交付（feat/v0.2-memory-slicer）
+
+基于合龙后的 `main`（`065227c`），纯 Python 3 标准库实现：
+1. **跨会话项目记忆压缩器（`alloy/memory.py` + `alloy/storage.py`）**：事务性平滑迁移新增第 7 张表 `project_facts`（支持 v0.1 四表旧库无损升级至七表），提供零外部模型规则提炼 + 可选本机有界 `ollama_http` 摘要增强、`repo_path + key` 去重覆盖、精简 Markdown 导出，以及密钥/环境变量值/仓库外绝对隐私路径防泄漏拦截。
+2. **多语言轻量符号切片扩展（`alloy/lang_slicers.py` + `alloy/slicer.py`）**：保持 `.py` Python `ast` 切片零回归，新增 JS/TS（`.js/.jsx/.ts/.tsx/.mjs`）、Swift（`.swift`）、C/C++（`.c/.cc/.cpp/.h/.hpp`）词法掩码与花括号层级平衡切片，统一复用双预算截断与 `saving_ratio`；`SliceRequest` 与 `build_slice()` 新增 `include_memory: bool = False`（CLI `--with-memory`），按关键词匹配最多 8 条活跃项目记忆注入头部。
+3. **胜者补丁安全预检与三方应用（`alloy/worktree.py` + `alloy/arena.py`）**：新增 `preview_apply_patch` 与 `Arena.apply_winner_patch(..., dry_run=True)`，强制检查主工作区干净度、零修改预检 `git apply --check --3way`（含 `with conflicts` 识别）、失败精准回滚不留脏状态，并统一加固 `patches/`、`outputs/`、`handoffs/` 多级及文件级符号链接拦截。
+4. **新增 CLI 入口（`alloy_cli.py`）**：`slice --with-memory`、`memory extract/list/export/prune`、`arena apply <run_id> [--dry-run | --confirm]`。
+
+Carbon 可直接对接 `MemoryStore(db)`、`build_slice(..., include_memory=True, storage=db)` 与 `Arena(db).apply_winner_patch(...)`，完整接口契约与已知边界见[架构契约第 7 节](ARCHITECTURE.md#7-v02-第二阶段契约跨会话记忆多语言切片与胜者补丁安全应用)，全量回归输出见[会话日志](SESSION_LOG.md)。HTTP 路由与 Web 面板联调留待后续前端分支。

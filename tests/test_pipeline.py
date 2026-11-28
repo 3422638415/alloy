@@ -157,7 +157,7 @@ class PipelineTests(RepositoryTest):
             self.assertEqual(upgraded.ledger_summary()[0]["total_tokens"], 42)
             self.assertEqual(upgraded.conn.execute("PRAGMA foreign_key_check").fetchall(), [])
             tables = {r[0] for r in upgraded.conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-            self.assertTrue({"pipeline_runs","pipeline_steps"} <= tables)
+            self.assertTrue({"pipeline_runs", "pipeline_steps", "project_facts"} <= tables)
         with Storage(dbfile) as reopened:
             self.assertEqual(reopened.get_slice("old")["sliced_tokens"], 15)
 

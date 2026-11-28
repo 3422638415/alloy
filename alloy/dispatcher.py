@@ -16,7 +16,7 @@ from .process import Cancellation, cancel_scope
 from .runners import RUNNERS
 from .runners.base import RunnerTask
 from .storage import Storage
-from .worktree import Worktrees
+from .worktree import Worktrees, safe_child_path
 
 
 @contextmanager
@@ -80,11 +80,8 @@ def _store_result(db, task, result):
         with db.transaction():
             _check_claim(db, run_id, slot, task.cancel_event)
             if state == "awaiting_handoff":
-                folder = task.data_dir / "outputs" / run_id
-                if folder.resolve() != folder:
-                    raise ValueError("建议文件目录包含符号链接")
-                folder.mkdir(parents=True, exist_ok=True)
-                path = folder / f"{slot}.md"
+                path = safe_child_path(task.data_dir, "outputs", run_id, f"{slot}.md", label="建议文件目录")
+                path.parent.mkdir(parents=True, exist_ok=True)
                 with path.open("x", encoding="utf-8") as stream:
                     artifact = path
                     stream.write(result.stdout)

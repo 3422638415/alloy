@@ -269,3 +269,65 @@ python3 alloy_cli.py run cleanup "$run_id"
 轮次字段包括 `id, status, reason, created_at, deadline, base_commit, worktree_path, current_node, step_count, total_tokens, cost_micros, est_cost_usd, retries, cleaned`。存储状态依次使用 `initializing, queued, running`，交接使用 `awaiting_handoff`，崩溃恢复使用 `interrupted`；终态为 `completed, failed, cancelled, halted_budget, halted_timeout`。
 
 `pipeline_steps` 的主键为 `(run_id, seq)`。步骤提供 `node_id, status, started_at, duration_ms, input_summary, exit_code, input_tokens, output_tokens, charged_tokens, cost_micros, outcome, output, review_comments, diff_stat, diff_bytes, artifact_path`。`input_summary` 为包含目标、任务摘要、切片长度和反馈摘录的 JSON 文本。`charged_tokens` 是预算占用，可能包含中断调用的预留；实测用量缺失时返回 `null`。
+
+## 7. v0.2 第二阶段契约：跨会话记忆、多语言切片与胜者补丁安全应用
+
+### 7.1 跨会话项目记忆压缩器（`alloy/memory.py` + `alloy/storage.py`）
+
+SQLite 在初始化文件锁与显式事务内无损迁移新增第 7 张表 `project_facts`（v0.1 四表与 v0.2 第一阶段六表库自动升级，不修改旧表结构或外键）：
+
+- **表字段**：`id, repo_path, category, key, summary, source_ref, confidence, updated_at, active`
+- **分类枚举**：`architecture | contract | pitfall | decision`
+- **去重与幂等**：`UNIQUE(repo_path, key)`，重复提炼同一事实键时覆盖更新 `category, summary, source_ref, confidence, updated_at, active` 并保持既有 `id`。
+- **安全防泄漏红线**：所有写入与提炼链路均经过 `sanitize_fact_text()`：
+  - 拦截/脱敏私钥块、常见 Token 前缀（`sk-*`/`ghp_*`/`AKIA*`/`AIza*`/`Bearer ...`/JWT）、凭据赋值（`API_KEY=...` 等）、带凭据 URL 以及当前进程敏感环境变量值；
+  - 将仓库内绝对路径归一化为相对路径，拦截仓库外绝对隐私路径（如 `/Users/...`、`~/.ssh/`、`~/.gemini/USER_CONTEXT.md`）替换为 `[已脱敏路径]`；
+  - 纯敏感键值片段或含密钥的 `key` 直接拦截不落库。
+
+供 Carbon 映射 HTTP API 的 Python 服务入口（每次请求独立 `with Storage() as db`，实例化 `MemoryStore(db)`）：
+
+| Python 方法 | 行为与返回值 |
+| --- | --- |
+| `MemoryStore(db).extract(repo_path, *, commit=None, from_run=None, from_pipeline=None, diff_text=None, use_ollama=False, ollama_model="qwen3.5:9b")` | 默认零外部模型规则提炼；`from_run` 仅允许已揭晓且存在胜者的轮次，`from_pipeline` 仅允许 `completed` 流水线。`use_ollama=True` 时先脱敏再调用本机有界 `OllamaHttpRunner.generate_bounded`，不可用时自动回退规则结果并写入 `warnings`。返回 `{repo_path, source_ref, extracted_count, facts, redacted_count, skipped_sensitive, ollama_used, warnings}`。 |
+| `MemoryStore(db).save_fact(repo_path, category, key, summary, source_ref="manual", *, confidence=0.85)` | 经脱敏与防泄漏校验后手动写入/更新单条项目事实，返回事实字典。 |
+| `MemoryStore(db).list(repo_path, *, category=None, include_inactive=False)` | 按 `updated_at DESC` 返回仓库项目事实列表（默认仅 `active=true`）。 |
+| `MemoryStore(db).export(repo_path, *, max_facts=50)` | 按四类分组导出精简 Markdown，返回 `{repo_path, count, markdown}`。 |
+| `MemoryStore(db).prune(fact_id, *, hard=False)` | 默认软停用（`active=false`），返回更新后的事实记录。 |
+
+### 7.2 多语言轻量符号切片与记忆注入（`alloy/lang_slicers.py` + `alloy/slicer.py`）
+
+- **支持语言与零回归**：
+  - `.py` 继续走原有 Python `ast` 精确解析路径，纯 `.py` 目标的全仓基线统计与切片行为 100% 保持不变；
+  - 新增支持 JS/TS（`.js/.jsx/.ts/.tsx/.mjs`）、Swift（`.swift`）、C/C++（`.c/.cc/.cpp/.h/.hpp`），目标限定符兼容 `.` 与 C++ `::`（如 `src/vec2.hpp:geo::math::Vec2::lengthSq`）。
+- **核心处理**：先执行保行号、保偏移词法掩码（剥离单/多行注释、Swift 嵌套块注释、普通/原始字符串、JS 模板字面量含嵌套 `${...}` 插值与正则字面量、C++ `R"delim(...)delim"`），再用花括号层级平衡定位起止行，提取同仓下游符号签名、上游调用点（±5 行）与关联测试签名，统一复用双预算优先级截断与 `saving_ratio` 计算。
+- **项目记忆头部注入**：
+  - `SliceRequest` 与 `build_slice(request, *, include_memory=None, storage=None, db_path=None)` 新增可选 `include_memory: bool = False`；
+  - 开启后按目标路径、文件名与符号关键词匹配最多 8 条活跃 `project_facts`，以 `Section(kind="memory", source="项目记忆", ...)` 置于切片头部，并统一计入 `max_chars` / `token_budget` 预算。
+- **多语言轻量切片已知边界限制**：
+  - 属于无外部编译器/Tree-sitter 的词法 + 花括号平衡引擎，不做完整类型推断、模板实例化或宏展开；
+  - C/C++ 中依赖预处理宏生成函数头/花括号（如复杂 `#ifdef` 不对称分支）或复杂运算符重载签名时可能退化为整文件切片；
+  - JS/TS 中未写显式声明的动态对象属性挂载、CommonJS 复杂解构重导出、或极少数与除法歧义的正则字面量可能漏检依赖或调用点；
+  - 同名短符号在无显式 `import`/`#include` 关系时按保守策略减少误报，可能省略部分隐式跨文件调用点；
+  - 未闭合花括号的损坏源码按尽力模式并附告警，不保证精确符号定位。
+
+### 7.3 胜者补丁安全预检与三方应用（`alloy/worktree.py` + `alloy/arena.py`）
+
+| Python 方法 | 行为与返回值 |
+| --- | --- |
+| `preview_apply_patch(repo_path, patch_bytes)` | 静态拦截越界路径与符号链接补丁（mode `120000`）；强制检查主工作区是否干净（忽略未跟踪 `.alloy_worktrees/`），脏工作区直接拒绝并返回中文诊断；主工作区干净时基于临时 `GIT_INDEX_FILE` 副本执行 `git apply --check --3way`（零修改工作区与原索引），结合退出码与 `with conflicts` 输出返回 `{repo_path, clean_worktree, applicable, dirty_files, files, conflicts, diagnostic, message}`。 |
+| `Arena(db).apply_winner_patch(run_id, *, dry_run=True)` | 仅允许 `revealed=true` 且 `winner_slot in ('slot_a','slot_b')` 的轮次调用；默认 `dry_run=True` 仅返回预检结果（附加 `run_id, winner_slot, dry_run, applied, patch_path`）；`dry_run=False` 时拒绝脏工作区或冲突并抛错，干净通过时执行 `git apply --3way`，若执行期异常或产生未合并项则精准恢复索引与受影响文件（绝不执行 `git reset --hard`）。 |
+| `safe_child_path(base, *parts, label=...)` | 逐级校验 `patches/`、`outputs/`、`handoffs/` 的目录与最终文件本身均非符号链接且严格位于受控目录内。 |
+
+### 7.4 v0.2 第二阶段新增 CLI 入口
+
+```sh
+python3 alloy_cli.py slice --repo . --target alloy/slicer.py:build_slice --with-memory
+python3 alloy_cli.py memory extract --repo . --commit HEAD
+python3 alloy_cli.py memory extract --repo . --from-run "$run_id"
+python3 alloy_cli.py memory extract --repo . --from-pipeline "$pipe_id"
+python3 alloy_cli.py memory list --repo . [--category architecture|contract|pitfall|decision] [--all]
+python3 alloy_cli.py memory export --repo . [--output /tmp/memory.md]
+python3 alloy_cli.py memory prune "$fact_id"
+python3 alloy_cli.py arena apply "$run_id" --dry-run
+python3 alloy_cli.py arena apply "$run_id" --confirm
+```

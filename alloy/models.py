@@ -30,18 +30,19 @@ class SliceRequest(JsonModel):
     error_stack: str = ""
     max_chars: int = 32000
     token_budget: int = 8000
+    include_memory: bool = False
 
 
 @dataclass
 class Section(JsonModel):
-    kind: Literal["target", "stack", "dependency", "caller", "test", "history"]
+    kind: Literal["memory", "target", "stack", "dependency", "caller", "test", "history"]
     source: str
     text: str
     start_line: int | None = None
     end_line: int | None = None
 
     def header(self) -> str:
-        labels = {"target": "目标", "stack": "堆栈", "dependency": "依赖",
+        labels = {"memory": "记忆", "target": "目标", "stack": "堆栈", "dependency": "依赖",
                   "caller": "调用点", "test": "测试", "history": "提交"}
         return f"## {labels[self.kind]} {self.source}\n\n"
 
@@ -155,3 +156,35 @@ class LedgerEntry(JsonModel):
     saved_tokens: int = 0
     id: str = field(default_factory=new_id)
     created_at: str = field(default_factory=now)
+
+
+FACT_CATEGORIES = ("architecture", "contract", "pitfall", "decision")
+FactCategory = Literal["architecture", "contract", "pitfall", "decision"]
+
+
+@dataclass
+class ProjectFact(JsonModel):
+    repo_path: str
+    category: FactCategory
+    key: str
+    summary: str
+    source_ref: str
+    confidence: float = 0.8
+    updated_at: str = field(default_factory=now)
+    active: bool = True
+    id: str = field(default_factory=new_id)
+
+    def __post_init__(self):
+        if self.category not in FACT_CATEGORIES:
+            raise ValueError(f"不支持的记忆分类：{self.category}")
+        if not isinstance(self.key, str) or not self.key.strip():
+            raise ValueError("记忆键不能为空")
+        if not isinstance(self.summary, str) or not self.summary.strip():
+            raise ValueError("记忆摘要不能为空")
+        if not (0.0 <= float(self.confidence) <= 1.0):
+            raise ValueError("记忆置信度必须在 0 与 1 之间")
+        self.key = self.key.strip()
+        self.summary = self.summary.strip()
+        self.source_ref = (self.source_ref or "").strip()
+        self.confidence = round(float(self.confidence), 4)
+        self.active = bool(self.active)

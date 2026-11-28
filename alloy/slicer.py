@@ -1,16 +1,18 @@
-"""Python 源码静态切片。所有位置均为原文件的一基闭区间。"""
+"""Python AST 与多语言轻量静态切片。所有位置均为原文件的一基闭区间。"""
 
 import ast
 import copy
 import os
 import tokenize
+from concurrent.futures import CancelledError
 from dataclasses import dataclass
 from pathlib import Path
 
+from .lang_slicers import MultiLangSource, collect_multilang_context, language_family
+from .memory import MAX_SLICE_FACTS, format_slice_memory, select_relevant_facts
 from .models import Section, SlicePack, SliceRequest
-from concurrent.futures import CancelledError
-
 from .process import cancel_scope, git, repo_root
+from .storage import DATA_DIR, Storage
 
 DEFINITIONS = (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
 SKIP = {".git", ".alloy_worktrees", ".venv", "venv", "__pycache__", "node_modules",
@@ -167,13 +169,99 @@ def load_sources(root):
     return sources, warnings
 
 
-def build_slice(request: SliceRequest) -> SlicePack:
+def load_multilang_sources(root: Path, families: set[str]):
+    sources, warnings = {}, []
+    for folder, dirs, files in os.walk(root):
+        parent = Path(folder)
+        dirs[:] = sorted(d for d in dirs if d not in SKIP and not (parent / d).is_symlink()
+                          and not (parent / d / ".git").exists())
+        for name in sorted(files):
+            _check_cancel()
+            path = parent / name
+            family = language_family(name)
+            if family not in families or path.is_symlink() or not path.is_file():
+                continue
+            rel = path.relative_to(root).as_posix()
+            try:
+                text = path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                warnings.append(f"{rel}：无法读取源码文件")
+                continue
+            source = MultiLangSource(rel, text, family)
+            sources[rel] = source
+            if source.error:
+                warnings.append(source.error)
+    return sources, warnings
+
+
+def _load_memory_section(root: Path, request: SliceRequest, *, storage: Storage | None,
+                         db_path: str | Path | None) -> Section | None:
+    facts: list[dict] = []
+    if storage is not None:
+        facts = select_relevant_facts(
+            storage, root, request.targets, error_stack=request.error_stack, limit=MAX_SLICE_FACTS
+        )
+    else:
+        candidate_db = Path(db_path) if db_path is not None else (DATA_DIR / "alloy.db")
+        if candidate_db.is_file():
+            with Storage(candidate_db) as db:
+                facts = select_relevant_facts(
+                    db, root, request.targets, error_stack=request.error_stack, limit=MAX_SLICE_FACTS
+                )
+    if not facts:
+        return None
+    return Section("memory", "项目记忆", format_slice_memory(facts))
+
+
+def build_slice(
+    request: SliceRequest,
+    *,
+    include_memory: bool | None = None,
+    storage: Storage | None = None,
+    db_path: str | Path | None = None,
+) -> SlicePack:
     if not request.targets or min(request.max_chars, request.token_budget) <= 0:
         raise ValueError("至少指定一个目标，字符与 Token 预算必须为正数")
+    use_memory = request.include_memory if include_memory is None else bool(include_memory)
+    if request.include_memory != use_memory:
+        request = SliceRequest(
+            request.repo_path, list(request.targets), request.error_stack,
+            request.max_chars, request.token_budget, include_memory=use_memory,
+        )
     root = repo_root(request.repo_path)
-    sources, warnings = load_sources(root)
+
+    # 先校验目标路径并判定所需语言切片器
+    parsed_targets: list[tuple[str, str, str, str | None]] = []
+    need_py = False
+    ml_families: set[str] = set()
+    for target in dict.fromkeys(request.targets):
+        name, _, symbol = target.partition(":")
+        path = Path(name)
+        if path.is_absolute():
+            if not path.is_relative_to(root):
+                raise ValueError(f"目标超出仓库：{name}")
+            path = path.relative_to(root)
+        if ".." in path.parts:
+            raise ValueError(f"目标超出仓库：{name}")
+        rel = path.as_posix()
+        if rel.endswith(".py"):
+            need_py = True
+            parsed_targets.append((target, rel, symbol, "python"))
+        else:
+            family = language_family(rel)
+            if family is None:
+                raise ValueError(f"无效或不支持的源码文件：{name}")
+            ml_families.add(family)
+            parsed_targets.append((target, rel, symbol, family))
+
+    py_sources, warnings = load_sources(root) if need_py else ({}, [])
+    ml_sources: dict[str, MultiLangSource] = {}
+    if ml_families:
+        ml_sources, ml_warnings = load_multilang_sources(root, ml_families)
+        warnings.extend(ml_warnings)
+
     symbols, classes = {}, set()
-    for source in sources.values():
+    for source in py_sources.values():
         _check_cancel()
         for scope in source.defs:
             key = ".".join(filter(None, (source.module, *scope)))
@@ -183,63 +271,95 @@ def build_slice(request: SliceRequest) -> SlicePack:
             if key.startswith("src.") and key[4:] not in symbols:
                 symbols[key[4:]] = (source.path, scope)
 
-    sections, selected, ranges = [], set(), {}
-    for target in dict.fromkeys(request.targets):
-        name, _, symbol = target.partition(":")
-        path = Path(name)
-        if path.is_absolute():
-            if not path.is_relative_to(root):
-                raise ValueError(f"目标超出仓库：{name}")
-            path = path.relative_to(root)
-        rel = path.as_posix()
-        if rel not in sources or ".." in path.parts:
-            raise ValueError(f"无效或不可读的 Python 文件：{name}")
-        source = sources[rel]
-        if symbol:
-            scope = tuple(symbol.split("."))
-            if scope not in source.defs:
-                raise ValueError(f"未找到符号：{target}")
-            node = source.defs[scope]
-            start, end = first_line(node), node.end_lineno
-            text = source.excerpt(start, end)
+    sections: list[Section] = []
+    if use_memory:
+        mem_section = _load_memory_section(root, request, storage=storage, db_path=db_path)
+        if mem_section is not None:
+            sections.append(mem_section)
+
+    py_selected, py_ranges = set(), {}
+    ml_selected, ml_ranges = set(), {}
+
+    for target, rel, symbol, kind in parsed_targets:
+        if kind == "python":
+            if rel not in py_sources:
+                raise ValueError(f"无效或不可读的 Python 文件：{rel}")
+            source = py_sources[rel]
+            if symbol:
+                scope = tuple(symbol.split("."))
+                if scope not in source.defs:
+                    raise ValueError(f"未找到符号：{target}")
+                node = source.defs[scope]
+                start, end = first_line(node), node.end_lineno
+                text = source.excerpt(start, end)
+            else:
+                start, end, text = 1, len(source.lines), source.text
+            for scope, node in source.defs.items():
+                if start <= node.lineno <= end:
+                    py_selected.add((rel, scope))
+            py_ranges.setdefault(rel, []).append((start, end))
+            sections.append(Section("target", target, text, start, end))
         else:
-            start, end, text = 1, len(source.lines), source.text
-        for scope, node in source.defs.items():
-            if start <= node.lineno <= end:
-                selected.add((rel, scope))
-        ranges.setdefault(rel, []).append((start, end))
-        sections.append(Section("target", target, text, start, end))
+            if rel not in ml_sources:
+                raise ValueError(f"无效或不可读的源码文件：{rel}")
+            source = ml_sources[rel]
+            if symbol:
+                norm_scope = tuple(p for p in symbol.replace("::", ".").split(".") if p)
+                sym = source.defs.get(norm_scope)
+                if sym is None:
+                    # 允许仅传末段名且在同文件唯一命中
+                    matches = [d for sc, d in source.defs.items() if sc[-1:] == norm_scope]
+                    if len(matches) == 1:
+                        sym = matches[0]
+                if sym is None:
+                    raise ValueError(f"未找到符号：{target}")
+                start, end = sym.start_line, sym.end_line
+                text = source.excerpt(start, end)
+            else:
+                start, end, text = 1, len(source.lines), source.text
+            for scope, sym in source.defs.items():
+                if start <= sym.start_line <= end:
+                    ml_selected.add((rel, scope))
+            ml_ranges.setdefault(rel, []).append((start, end))
+            sections.append(Section("target", target, text, start, end))
+
     if request.error_stack:
         sections.append(Section("stack", "", request.error_stack))
 
     dependencies, callers, tests = {}, {}, {}
-    test_names = {pattern.format(Path(rel).stem) for rel in ranges for pattern in ("test_{}", "{}_test")}
-    for source in sources.values():
-        _check_cancel()
-        is_test = Path(source.path).name.startswith("test_") or source.path.endswith("_test.py")
-        related = Path(source.path).stem in test_names
-        for call in source.calls:
-            ref = source.resolve(call.callee, call.scope, symbols, classes)
-            if ref is None:
-                continue
-            line = call.node.lineno
-            inside = any(a <= line <= b for a, b in ranges.get(source.path, []))
-            if inside and ref not in selected:
-                other, scope = ref
-                node = sources[other].defs[scope]
-                dependencies[ref] = Section("dependency", other + ":" + ".".join(scope),
-                                             signature(node), first_line(node), node.end_lineno)
-            if ref in selected and not inside:
-                related = True
-                a, b = max(1, line-5), min(len(source.lines), call.node.end_lineno+5)
-                callers[source.path, a, b] = Section("caller", f"{source.path}:{a}-{b}",
-                                                      source.excerpt(a, b), a, b)
-        if is_test and related:
-            for scope, node in source.defs.items():
-                if scope[-1].startswith("test") and (source.path, scope) not in selected:
-                    tests[source.path, scope] = Section("test", source.path + ":" + ".".join(scope),
-                                                         signature(node), first_line(node), node.end_lineno)
-    sections.extend([*dependencies.values(), *callers.values(), *tests.values()])
+    if need_py:
+        test_names = {pattern.format(Path(rel).stem) for rel in py_ranges for pattern in ("test_{}", "{}_test")}
+        for source in py_sources.values():
+            _check_cancel()
+            is_test = Path(source.path).name.startswith("test_") or source.path.endswith("_test.py")
+            related = Path(source.path).stem in test_names
+            for call in source.calls:
+                ref = source.resolve(call.callee, call.scope, symbols, classes)
+                if ref is None:
+                    continue
+                line = call.node.lineno
+                inside = any(a <= line <= b for a, b in py_ranges.get(source.path, []))
+                if inside and ref not in py_selected:
+                    other, scope = ref
+                    node = py_sources[other].defs[scope]
+                    dependencies[ref] = Section("dependency", other + ":" + ".".join(scope),
+                                                 signature(node), first_line(node), node.end_lineno)
+                if ref in py_selected and not inside:
+                    related = True
+                    a, b = max(1, line-5), min(len(source.lines), call.node.end_lineno+5)
+                    callers[source.path, a, b] = Section("caller", f"{source.path}:{a}-{b}",
+                                                          source.excerpt(a, b), a, b)
+            if is_test and related:
+                for scope, node in source.defs.items():
+                    if scope[-1].startswith("test") and (source.path, scope) not in py_selected:
+                        tests[source.path, scope] = Section("test", source.path + ":" + ".".join(scope),
+                                                             signature(node), first_line(node), node.end_lineno)
+
+    ml_deps, ml_callers, ml_tests = ([], [], [])
+    if ml_sources:
+        ml_deps, ml_callers, ml_tests = collect_multilang_context(ml_sources, ml_selected, ml_ranges)
+
+    sections.extend([*dependencies.values(), *ml_deps, *callers.values(), *ml_callers, *tests.values(), *ml_tests])
     try:
         history = git(root, "log", "-3", "--oneline", "--no-decorate").decode(errors="replace").strip()
         if history:
@@ -261,7 +381,7 @@ def build_slice(request: SliceRequest) -> SlicePack:
             break
         kept.append(section)
         used += overhead + len(section.text)
-    full = sum(len(s.text) for s in sources.values())
+    full = sum(len(s.text) for s in py_sources.values()) + sum(len(s.text) for s in ml_sources.values())
     full_tokens, tokens = (full + 3) // 4, (used + 3) // 4
     return SlicePack(request, kept, full, used, full_tokens, tokens,
                      1 - tokens / full_tokens if full_tokens else 0.0, truncated, warnings)

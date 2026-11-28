@@ -98,3 +98,84 @@ class TreeTests(RepositoryTest):
         with self.assertRaises(ValueError):
             self.engine.cleanup("r", "slot_a")
         self.assertTrue((wt / "keep.txt").exists())
+
+    def test_preview_and_3way_apply_handles_merge_conflict_rollback_and_security(self):
+        from alloy.worktree import apply_patch_3way, preview_apply_patch
+        self.write("doc.txt", "line1\nline2\nline3\nline4\n")
+        self.commit("新增 doc")
+        base = self.git("rev-parse", "HEAD")
+
+        # 构造基于旧提交修改 line1 的完整补丁
+        wt = self.engine.create("r3way", "slot_a", base)
+        (wt / "doc.txt").write_text("LINE1\nline2\nline3\nline4\n")
+        patch_bytes = self.engine.collect("r3way", "slot_a", base, ["true"]).patch
+        self.engine.cleanup("r3way", "slot_a")
+
+        # 主分支推进修改不重叠的 line4，验证 --3way 预检与实际应用都能干净合并
+        self.write("doc.txt", "line1\nline2\nline3\nLINE4\n")
+        self.commit("主线修改尾部")
+        preview = preview_apply_patch(self.repo, patch_bytes)
+        self.assertTrue(preview["clean_worktree"])
+        self.assertTrue(preview["applicable"])
+        self.assertEqual(preview["files"], ["doc.txt"])
+        self.assertEqual(preview["conflicts"], [])
+        self.assertEqual(self.git("status", "--porcelain"), "")
+
+        applied = apply_patch_3way(self.repo, patch_bytes)
+        self.assertTrue(applied["applied"])
+        self.assertEqual((self.repo / "doc.txt").read_text(), "LINE1\nline2\nline3\nLINE4\n")
+
+        # 恢复并制造同一行冲突，验证预检检出冲突且工作区仍完全干净
+        self.git("checkout", "HEAD", "--", "doc.txt")
+        self.git("reset", "-q", "HEAD")
+        self.write("doc.txt", "CONFLICT1\nline2\nline3\nLINE4\n")
+        self.commit("制造首行冲突")
+        conflict_preview = preview_apply_patch(self.repo, patch_bytes)
+        self.assertTrue(conflict_preview["clean_worktree"])
+        self.assertFalse(conflict_preview["applicable"])
+        self.assertTrue(conflict_preview["conflicts"])
+        self.assertEqual(self.git("status", "--porcelain"), "")
+        with self.assertRaisesRegex(ValueError, "冲突|无法干净应用"):
+            apply_patch_3way(self.repo, patch_bytes)
+        self.assertEqual(self.git("status", "--porcelain"), "")
+
+        # 符号链接补丁与越界路径补丁必须直接拦截
+        symlink_patch = (
+            b"diff --git a/evil b/evil\nnew file mode 120000\n--- /dev/null\n+++ b/evil\n"
+            b"@@ -0,0 +1 @@\n+/etc/passwd\n"
+        )
+        with self.assertRaisesRegex(ValueError, "符号链接"):
+            preview_apply_patch(self.repo, symlink_patch)
+        escape_patch = (
+            b"diff --git a/../escape.txt b/../escape.txt\nnew file mode 100644\n"
+            b"--- /dev/null\n+++ b/../escape.txt\n@@ -0,0 +1 @@\n+bad\n"
+        )
+        with self.assertRaisesRegex(ValueError, "越界"):
+            preview_apply_patch(self.repo, escape_patch)
+
+        # 模拟运行期 apply 阶段突发失败时，确认精准回滚不留新增文件或脏索引
+        from unittest.mock import patch as mock_patch
+        from alloy.process import Output
+        wt2 = self.engine.create("rrollback", "slot_a", self.git("rev-parse", "HEAD"))
+        (wt2 / "newdir").mkdir()
+        (wt2 / "newdir" / "added.txt").write_text("hello\n")
+        (wt2 / "doc.txt").write_text("CONFLICT1\nCHANGED\nline3\nLINE4\n")
+        new_patch = self.engine.collect("rrollback", "slot_a", self.git("rev-parse", "HEAD"), ["true"]).patch
+        self.engine.cleanup("rrollback", "slot_a")
+
+        real_run = __import__("alloy.worktree", fromlist=["run"]).run
+        def fake_run(argv, cwd, **kwargs):
+            if "apply" in argv and "--check" not in argv:
+                # 模拟已写入部分文件后发生冲突返回非零
+                (cwd / "newdir").mkdir(exist_ok=True)
+                (cwd / "newdir" / "added.txt").write_text("dirty\n")
+                (cwd / "doc.txt").write_text("BROKEN\n")
+                return Output(1, b"", 5, False, False, b"Applied patch to 'doc.txt' with conflicts.\n")
+            return real_run(argv, cwd, **kwargs)
+
+        with mock_patch("alloy.worktree.run", side_effect=fake_run):
+            with self.assertRaisesRegex(ValueError, "自动回滚"):
+                apply_patch_3way(self.repo, new_patch)
+        self.assertFalse((self.repo / "newdir" / "added.txt").exists())
+        self.assertEqual((self.repo / "doc.txt").read_text(), "CONFLICT1\nline2\nline3\nLINE4\n")
+        self.assertEqual(self.git("status", "--porcelain"), "")

@@ -3,17 +3,15 @@
 import json
 import shlex
 
+from ..worktree import safe_child_path
 from .base import Runner, RunnerResult, RunnerTask
 
 
 class HandoffPack(Runner):
     def dispatch(self, task: RunnerTask) -> RunnerResult:
-        folder = task.data_dir / "handoffs" / task.run.id
-        if folder.resolve() != folder:
-            raise ValueError("交接包目录包含符号链接")
-        folder.mkdir(parents=True, exist_ok=True)
         slot = task.candidate.slot_label
-        path = folder / f"{slot}.json"
+        path = safe_child_path(task.data_dir, "handoffs", task.run.id, f"{slot}.json", label="交接包目录")
+        path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "run_id": task.run.id, "slot_label": slot, "model_name": task.candidate.model_name,
             "task_title": task.run.task_title, "task_prompt": task.run.task_prompt,

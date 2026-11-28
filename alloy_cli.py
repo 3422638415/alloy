@@ -9,7 +9,8 @@ from pathlib import Path
 
 from alloy import runners
 from alloy.arena import Arena, SLOTS
-from alloy.models import EFFORTS, SliceRequest, SlotSpec
+from alloy.memory import MemoryStore
+from alloy.models import EFFORTS, FACT_CATEGORIES, SliceRequest, SlotSpec
 from alloy.pipeline import Pipeline
 from alloy.pipeline_models import template
 from alloy.server import serve_forever
@@ -50,6 +51,7 @@ def arguments():
     add_targets(slicing)
     slicing.add_argument("--error-stack", default="", help="可选报错堆栈文本")
     slicing.add_argument("--markdown", type=Path, help="另存 Markdown 文件")
+    slicing.add_argument("--with-memory", action="store_true", help="按路径与符号关键词附入最多 8 条活跃项目记忆")
     arena = groups.add_parser("arena", help="管理盲评轮次").add_subparsers(dest="action", required=True)
     create = arena.add_parser("create", help="创建双候选交接任务")
     add_targets(create)
@@ -71,8 +73,31 @@ def arguments():
     decide = arena.add_parser("decide", help="盲选、揭晓并导出胜者补丁")
     decide.add_argument("run_id", help="轮次标识")
     decide.add_argument("winner", choices=(*SLOTS, "tie", "discard"), help="胜者、平局或均放弃")
+    apply_cmd = arena.add_parser("apply", help="安全预检或三方应用胜者补丁")
+    apply_cmd.add_argument("run_id", help="轮次标识")
+    apply_mode = apply_cmd.add_mutually_exclusive_group()
+    apply_mode.add_argument("--dry-run", action="store_true", help="仅预检可应用性与冲突（默认）")
+    apply_mode.add_argument("--confirm", action="store_true", help="确认执行三方安全应用")
     cleanup = arena.add_parser("cleanup", help="清理本轮候选工作区与分支")
     cleanup.add_argument("run_id", help="轮次标识")
+    memory = groups.add_parser("memory", help="管理跨会话项目记忆").add_subparsers(dest="action", required=True)
+    mem_extract = memory.add_parser("extract", help="从提交、盲评或流水线提炼项目记忆")
+    mem_extract.add_argument("--repo", default=".", help="目标 Git 仓库根目录")
+    mem_src = mem_extract.add_mutually_exclusive_group()
+    mem_src.add_argument("--from-run", help="从已揭晓且存在胜者的盲评轮次提炼")
+    mem_src.add_argument("--from-pipeline", help="从已完成的流水线提炼")
+    mem_src.add_argument("--commit", help="从指定提交引用提炼（默认 HEAD）")
+    mem_extract.add_argument("--use-ollama", action="store_true", help="可选启用本机 Ollama 摘要增强")
+    mem_extract.add_argument("--ollama-model", default="qwen3.5:9b", help="本机 Ollama 模型名")
+    mem_list = memory.add_parser("list", help="查询仓库项目记忆")
+    mem_list.add_argument("--repo", default=".", help="目标 Git 仓库根目录")
+    mem_list.add_argument("--category", choices=FACT_CATEGORIES, help="按记忆分类过滤")
+    mem_list.add_argument("--all", dest="include_inactive", action="store_true", help="包含已停用记录")
+    mem_export = memory.add_parser("export", help="导出精简 Markdown 项目记忆")
+    mem_export.add_argument("--repo", default=".", help="目标 Git 仓库根目录")
+    mem_export.add_argument("--output", type=Path, help="可选另存 Markdown 文件")
+    mem_prune = memory.add_parser("prune", help="停用指定项目记忆")
+    mem_prune.add_argument("fact_id", help="记忆标识")
     groups.add_parser("ledger", help="查询效能账本").add_subparsers(
         dest="action", required=True).add_parser("summary", help="按模型与任务类别汇总")
     runs = groups.add_parser("run", help="运行有预算的条件流水线").add_subparsers(dest="action", required=True)
@@ -123,12 +148,31 @@ def dispatch(args, db):
         return pipeline.cleanup(args.run_id)
     if args.command == "slice":
         query = SliceRequest(str(Path(args.repo).resolve()), args.target, args.error_stack,
-                             args.max_chars, args.token_budget)
-        pack = build_slice(query)
+                             args.max_chars, args.token_budget, include_memory=args.with_memory)
+        pack = build_slice(query, storage=db)
         if args.markdown:
             args.markdown.write_text(pack.to_markdown(), encoding="utf-8")
         db.save_slice(pack)
         return pack.to_dict()
+    if args.command == "memory":
+        store = MemoryStore(db)
+        if args.action == "extract":
+            return store.extract(
+                args.repo,
+                commit=args.commit,
+                from_run=args.from_run,
+                from_pipeline=args.from_pipeline,
+                use_ollama=args.use_ollama,
+                ollama_model=args.ollama_model,
+            )
+        if args.action == "list":
+            return store.list(args.repo, category=args.category, include_inactive=args.include_inactive)
+        if args.action == "export":
+            result = store.export(args.repo)
+            if args.output:
+                args.output.write_text(result["markdown"], encoding="utf-8")
+            return result
+        return store.prune(args.fact_id)
     if args.command == "ledger":
         return db.ledger_summary()
     arena = Arena(db)
@@ -143,6 +187,8 @@ def dispatch(args, db):
         return arena.collect(args.run_id, args.slot, timeout=args.timeout, output_limit=args.output_limit)
     if args.action == "decide":
         return arena.decide(args.run_id, args.winner)
+    if args.action == "apply":
+        return arena.apply_winner_patch(args.run_id, dry_run=not args.confirm)
     return arena.cleanup(args.run_id)
 
 

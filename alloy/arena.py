@@ -15,7 +15,7 @@ from .runners.base import RunnerTask
 from .runners import RUNNERS
 from .slicer import build_slice
 from .storage import Storage
-from .worktree import Worktrees
+from .worktree import Worktrees, apply_patch_3way, preview_apply_patch, safe_child_path
 
 SLOTS = ("slot_a", "slot_b")
 
@@ -128,11 +128,12 @@ class Arena:
     def _export_patch(self, run_id, slot):
         row = self.db._one("SELECT diff_patch FROM arena_candidates WHERE run_id=? AND slot_label=?",
                            run_id, slot)
-        folder = self.data / "patches" / run_id
-        if folder.resolve() != folder:
-            raise ValueError("补丁导出目录包含符号链接")
+        path = safe_child_path(self.data, "patches", run_id, f"{slot}.patch", label="补丁导出目录")
+        folder = path.parent
         folder.mkdir(parents=True, exist_ok=True)
-        path = folder / f"{slot}.patch"
+        # 再次校验目标文件本身不是符号链接
+        if path.is_symlink():
+            raise ValueError("补丁导出路径包含符号链接")
         with tempfile.NamedTemporaryFile(dir=folder, delete=False) as stream:
             tmp = Path(stream.name)
             try:
@@ -142,6 +143,41 @@ class Arena:
             finally:
                 tmp.unlink(missing_ok=True)
         return str(path)
+
+    def apply_winner_patch(self, run_id: str, *, dry_run: bool = True) -> dict:
+        """安全预检或三方应用已揭晓轮次的胜者补丁；默认仅预检（dry_run=True）。"""
+        with self._lock(run_id):
+            run = self.db._run(run_id)
+            if not run["revealed"]:
+                raise ValueError("本轮尚未揭晓，禁止预检或应用补丁")
+            winner = run["winner_slot"]
+            if winner not in SLOTS:
+                raise ValueError("本轮不存在胜者槽位，无法应用补丁")
+            row = self.db._one(
+                "SELECT diff_patch FROM arena_candidates WHERE run_id=? AND slot_label=?",
+                run_id, winner,
+            )
+            patch_bytes = bytes(row["diff_patch"])
+            patch_path = safe_child_path(self.data, "patches", run_id, f"{winner}.patch", label="补丁导出目录")
+            if dry_run:
+                result = preview_apply_patch(run["repo_path"], patch_bytes)
+                result.update({
+                    "run_id": run_id,
+                    "winner_slot": winner,
+                    "dry_run": True,
+                    "applied": False,
+                    "patch_path": str(patch_path) if patch_path.is_file() else None,
+                })
+                return result
+            result = apply_patch_3way(run["repo_path"], patch_bytes)
+            result.update({
+                "run_id": run_id,
+                "winner_slot": winner,
+                "dry_run": False,
+                "applied": True,
+                "patch_path": str(patch_path) if patch_path.is_file() else None,
+            })
+            return result
 
     def decide(self, run_id, winner):
         if winner not in (*SLOTS, "tie", "discard"):

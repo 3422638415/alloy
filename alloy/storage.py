@@ -7,23 +7,23 @@ import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
 
-from .models import ArenaRun, CandidateSlot, LedgerEntry, SlicePack
+from .models import ArenaRun, CandidateSlot, FACT_CATEGORIES, LedgerEntry, ProjectFact, SlicePack, new_id, now
 
 DATA_DIR = Path(__file__).resolve().parents[1] / "data"
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS slices (
+SCHEMA_STATEMENTS = (
+"""CREATE TABLE IF NOT EXISTS slices (
  id TEXT PRIMARY KEY, created_at TEXT NOT NULL, repo_path TEXT NOT NULL,
  query_json TEXT NOT NULL, full_repo_tokens INTEGER NOT NULL, sliced_tokens INTEGER NOT NULL,
  saving_ratio REAL NOT NULL, payload_json TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS arena_runs (
+)""",
+"""CREATE TABLE IF NOT EXISTS arena_runs (
  id TEXT PRIMARY KEY, created_at TEXT NOT NULL, repo_path TEXT NOT NULL, base_commit TEXT NOT NULL,
  task_title TEXT NOT NULL, task_prompt TEXT NOT NULL, test_cmd TEXT NOT NULL,
  slice_id TEXT REFERENCES slices(id), task_category TEXT NOT NULL, status TEXT NOT NULL,
  winner_slot TEXT, revealed INTEGER NOT NULL CHECK(revealed IN (0,1))
-);
-CREATE TABLE IF NOT EXISTS arena_candidates (
+)""",
+"""CREATE TABLE IF NOT EXISTS arena_candidates (
  id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES arena_runs(id) ON DELETE CASCADE,
  slot_label TEXT NOT NULL, runner_type TEXT NOT NULL, model_name TEXT NOT NULL,
  branch_name TEXT NOT NULL, worktree_path TEXT NOT NULL, status TEXT NOT NULL,
@@ -31,15 +31,15 @@ CREATE TABLE IF NOT EXISTS arena_candidates (
  test_exit_code INTEGER, test_output TEXT NOT NULL, diff_stat TEXT NOT NULL, diff_patch BLOB NOT NULL,
  notes TEXT NOT NULL, first_pass_ok INTEGER, retries INTEGER NOT NULL,
  UNIQUE(run_id, slot_label), UNIQUE(run_id, id)
-);
-CREATE TABLE IF NOT EXISTS ledger_entries (
+)""",
+"""CREATE TABLE IF NOT EXISTS ledger_entries (
  id TEXT PRIMARY KEY, created_at TEXT NOT NULL, run_id TEXT NOT NULL, candidate_id TEXT NOT NULL UNIQUE,
  task_category TEXT NOT NULL, runner_type TEXT NOT NULL, model_name TEXT NOT NULL,
  first_pass_ok INTEGER NOT NULL, retries INTEGER NOT NULL, duration_ms INTEGER NOT NULL,
  total_tokens INTEGER, est_cost_usd REAL, saved_tokens INTEGER NOT NULL, verdict TEXT NOT NULL,
  FOREIGN KEY(run_id, candidate_id) REFERENCES arena_candidates(run_id,id) ON DELETE CASCADE
-);
-CREATE TABLE IF NOT EXISTS pipeline_runs (
+)""",
+"""CREATE TABLE IF NOT EXISTS pipeline_runs (
  id TEXT PRIMARY KEY, created_at TEXT NOT NULL, deadline REAL NOT NULL, repo_path TEXT NOT NULL,
  base_commit TEXT NOT NULL, worktree_path TEXT NOT NULL, task TEXT NOT NULL, targets TEXT NOT NULL,
  test_cmd TEXT NOT NULL, definition TEXT NOT NULL, current_node TEXT NOT NULL, status TEXT NOT NULL,
@@ -47,16 +47,27 @@ CREATE TABLE IF NOT EXISTS pipeline_runs (
  total_tokens INTEGER NOT NULL DEFAULT 0, cost_micros INTEGER NOT NULL DEFAULT 0,
  retries TEXT NOT NULL DEFAULT '{}', context TEXT NOT NULL DEFAULT '', feedback TEXT NOT NULL DEFAULT '',
  cleaned INTEGER NOT NULL DEFAULT 0
-);
-CREATE TABLE IF NOT EXISTS pipeline_steps (
+)""",
+"""CREATE TABLE IF NOT EXISTS pipeline_steps (
  run_id TEXT NOT NULL REFERENCES pipeline_runs(id) ON DELETE CASCADE, seq INTEGER NOT NULL,
  node_id TEXT NOT NULL, status TEXT NOT NULL, started_at REAL NOT NULL, duration_ms INTEGER,
  input_summary TEXT NOT NULL, exit_code INTEGER, input_tokens INTEGER, output_tokens INTEGER,
  charged_tokens INTEGER NOT NULL DEFAULT 0, cost_micros INTEGER NOT NULL DEFAULT 0,
  diff_stat TEXT, diff_patch BLOB, review_comments TEXT, output TEXT, outcome TEXT, artifact_path TEXT,
  PRIMARY KEY(run_id,seq)
-);
-"""
+)""",
+"""CREATE TABLE IF NOT EXISTS project_facts (
+ id TEXT PRIMARY KEY, repo_path TEXT NOT NULL,
+ category TEXT NOT NULL CHECK(category IN ('architecture','contract','pitfall','decision')),
+ key TEXT NOT NULL, summary TEXT NOT NULL, source_ref TEXT NOT NULL,
+ confidence REAL NOT NULL CHECK(confidence >= 0.0 AND confidence <= 1.0),
+ updated_at TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1 CHECK(active IN (0,1)),
+ UNIQUE(repo_path, key)
+)""",
+"""CREATE INDEX IF NOT EXISTS idx_project_facts_repo_active
+ ON project_facts(repo_path, active, updated_at DESC)""",
+)
+SCHEMA = ";\n".join(SCHEMA_STATEMENTS) + ";\n"
 
 
 CANDIDATE_COLUMNS = {
@@ -80,12 +91,12 @@ class Storage:
             with lock_path.open("a") as schema_lock:
                 fcntl.flock(schema_lock, fcntl.LOCK_EX)
                 self.conn.execute("PRAGMA journal_mode=WAL")
-                self.conn.executescript(SCHEMA)
-                missing = CANDIDATE_COLUMNS.keys() - self._columns()
-                if missing:
-                    with self.transaction():
-                        for name in sorted(missing):
-                            self.conn.execute(f"ALTER TABLE arena_candidates ADD COLUMN {name} {CANDIDATE_COLUMNS[name]}")
+                with self.transaction():
+                    for statement in SCHEMA_STATEMENTS:
+                        self.conn.execute(statement)
+                    missing = CANDIDATE_COLUMNS.keys() - self._columns()
+                    for name in sorted(missing):
+                        self.conn.execute(f"ALTER TABLE arena_candidates ADD COLUMN {name} {CANDIDATE_COLUMNS[name]}")
         except BaseException:
             self.conn.close()
             raise
@@ -277,3 +288,68 @@ class Storage:
           FROM ledger_entries e JOIN arena_runs r ON r.id=e.run_id WHERE r.revealed=1
           GROUP BY e.model_name,e.task_category ORDER BY e.model_name,e.task_category
         """)]
+
+    @staticmethod
+    def _decode_fact(row) -> dict:
+        item = dict(row)
+        item["active"] = bool(item["active"])
+        return item
+
+    def upsert_fact(self, fact: ProjectFact) -> dict:
+        """按 repo_path + key 去重覆盖更新项目事实。"""
+        if not isinstance(fact, ProjectFact):
+            raise ValueError("必须提供有效的 ProjectFact 对象")
+        self.conn.execute(
+            """
+            INSERT INTO project_facts
+                (id, repo_path, category, key, summary, source_ref, confidence, updated_at, active)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(repo_path, key) DO UPDATE SET
+                category=excluded.category,
+                summary=excluded.summary,
+                source_ref=excluded.source_ref,
+                confidence=excluded.confidence,
+                updated_at=excluded.updated_at,
+                active=excluded.active
+            """,
+            (fact.id or new_id(), fact.repo_path, fact.category, fact.key, fact.summary,
+             fact.source_ref, fact.confidence, fact.updated_at or now(), int(bool(fact.active))),
+        )
+        row = self._one("SELECT * FROM project_facts WHERE repo_path=? AND key=?", fact.repo_path, fact.key)
+        return self._decode_fact(row)
+
+    def get_fact(self, fact_id: str) -> dict:
+        row = self.conn.execute("SELECT * FROM project_facts WHERE id=?", (fact_id,)).fetchone()
+        if row is None:
+            raise ValueError("未找到指定项目记忆")
+        return self._decode_fact(row)
+
+    def list_facts(self, repo_path: str | None = None, *, category: str | None = None,
+                   include_inactive: bool = False) -> list[dict]:
+        clauses, params = [], []
+        if repo_path is not None:
+            clauses.append("repo_path=?")
+            params.append(repo_path)
+        if category is not None:
+            if category not in FACT_CATEGORIES:
+                raise ValueError(f"不支持的记忆分类：{category}")
+            clauses.append("category=?")
+            params.append(category)
+        if not include_inactive:
+            clauses.append("active=1")
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        rows = self.conn.execute(
+            f"SELECT * FROM project_facts {where} ORDER BY updated_at DESC, id ASC", tuple(params)
+        ).fetchall()
+        return [self._decode_fact(row) for row in rows]
+
+    def prune_fact(self, fact_id: str, *, hard: bool = False) -> dict:
+        """停用或物理删除一条项目记忆。默认软停用（active=0）以便审计追踪。"""
+        existing = self.get_fact(fact_id)
+        if hard:
+            self.conn.execute("DELETE FROM project_facts WHERE id=?", (fact_id,))
+            existing["active"] = False
+            return existing
+        ts = now()
+        self.conn.execute("UPDATE project_facts SET active=0, updated_at=? WHERE id=?", (ts, fact_id))
+        return self.get_fact(fact_id)

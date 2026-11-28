@@ -28,8 +28,11 @@ class ArenaTests(RepositoryTest):
             self.assertEqual(db.list_slices(), [])
         with closing(sqlite3.connect(self.data / "alloy.db")) as conn:
             self.assertEqual(conn.execute("pragma journal_mode").fetchone()[0], "wal")
-            self.assertEqual({r[0] for r in conn.execute("select name from sqlite_master where type='table'")},
-                             {"slices", "arena_runs", "arena_candidates", "ledger_entries", "pipeline_runs", "pipeline_steps"})
+            self.assertEqual(
+                {r[0] for r in conn.execute("select name from sqlite_master where type='table'")},
+                {"slices", "arena_runs", "arena_candidates", "ledger_entries",
+                 "pipeline_runs", "pipeline_steps", "project_facts"},
+            )
 
     def test_blind_collect_retry_decide_patch_cleanup_and_ledger(self):
         self.write("main.py", "# 主工作区草稿\n")
@@ -136,3 +139,78 @@ class ArenaTests(RepositoryTest):
             for view in (run, db.get_run(run["id"]), db.list_runs()[0]):
                 for word in ("甲", "乙", "handoff_pack"):
                     self.assertNotIn(word, json.dumps(view, ensure_ascii=False))
+
+    def test_arena_apply_winner_patch_dirty_guard_dry_run_and_confirm(self):
+        run = self.create()
+        rid = run["id"]
+        # 未揭晓前禁止预检或应用
+        code, err = self.command([sys.executable, str(CLI), "--data-dir", str(self.data),
+                                  "arena", "apply", rid], check=False)
+        self.assertNotEqual(code, 0)
+        self.assertIn("尚未揭晓", err)
+
+        for cand in run["candidates"]:
+            wt = Path(cand["worktree_path"])
+            if cand["slot_label"] == "slot_a":
+                (wt / "main.py").write_text("def answer():\n    return 2\n")
+            self.call("arena", "collect", rid, cand["slot_label"])
+        self.call("arena", "decide", rid, "slot_a")
+
+        # 脏工作区：默认 dry-run 报告不可应用，--confirm 强制拒绝且不改动草稿
+        self.write("main.py", "# 本地未提交草稿\n")
+        dirty_preview = self.call("arena", "apply", rid)
+        self.assertFalse(dirty_preview["clean_worktree"])
+        self.assertFalse(dirty_preview["applicable"])
+        self.assertFalse(dirty_preview["applied"])
+        self.assertIn("未提交修改", dirty_preview["message"])
+        code, err = self.command([sys.executable, str(CLI), "--data-dir", str(self.data),
+                                  "arena", "apply", rid, "--confirm"], check=False)
+        self.assertNotEqual(code, 0)
+        self.assertIn("未提交修改", err)
+        self.assertEqual((self.repo / "main.py").read_text(), "# 本地未提交草稿\n")
+
+        # 恢复干净工作区：先 --dry-run 预检不修改主工作区，再 --confirm 真正生效
+        self.git("checkout", "--", "main.py")
+        preview = self.call("arena", "apply", rid, "--dry-run")
+        self.assertTrue(preview["clean_worktree"])
+        self.assertTrue(preview["applicable"])
+        self.assertFalse(preview["applied"])
+        self.assertEqual(preview["files"], ["main.py"])
+        self.assertIn("return 1", (self.repo / "main.py").read_text())
+
+        applied = self.call("arena", "apply", rid, "--confirm")
+        self.assertTrue(applied["applied"])
+        self.assertFalse(applied["dry_run"])
+        self.assertIn("return 2", (self.repo / "main.py").read_text())
+        self.call("arena", "cleanup", rid)
+
+    def test_arena_apply_blocks_symlinked_patch_file_and_tie_runs(self):
+        run = self.create()
+        rid = run["id"]
+        for cand in run["candidates"]:
+            self.call("arena", "collect", rid, cand["slot_label"])
+        self.call("arena", "decide", rid, "tie")
+        code, err = self.command([sys.executable, str(CLI), "--data-dir", str(self.data),
+                                  "arena", "apply", rid], check=False)
+        self.assertNotEqual(code, 0)
+        self.assertIn("不存在胜者", err)
+        self.call("arena", "cleanup", rid)
+
+        # 补丁目标文件本身被替换为符号链接时，导出与应用均必须拦截
+        run2 = self.create()
+        rid2 = run2["id"]
+        for cand in run2["candidates"]:
+            wt = Path(cand["worktree_path"])
+            (wt / "main.py").write_text("def answer():\n    return 2\n")
+            self.call("arena", "collect", rid2, cand["slot_label"])
+        patch_dir = self.data / "patches" / rid2
+        patch_dir.mkdir(parents=True, exist_ok=True)
+        victim = self.root / "victim.patch"
+        victim.write_text("原内容")
+        (patch_dir / "slot_a.patch").symlink_to(victim)
+        code, err = self.command([sys.executable, str(CLI), "--data-dir", str(self.data),
+                                  "arena", "decide", rid2, "slot_a"], check=False)
+        self.assertNotEqual(code, 0)
+        self.assertIn("符号链接", err)
+        self.assertEqual(victim.read_text(), "原内容")
+        self.call("arena", "cleanup", rid2)
