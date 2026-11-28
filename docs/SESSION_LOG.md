@@ -734,3 +734,33 @@ Ran 122 tests in 38.974s
 OK
 ```
 </details>
+
+
+## 2026-11-28 — v1.0 无损合龙、智能路由卡片集成、并发复审与 v1.0.0 正式封版（feat/v1.0-release → main）
+
+- **无损合龙与 Worktree 清理**：
+  - 从 `main`（`89a17da` / `v0.3.0`）切出 `feat/v1.0-release` 并合并 Astra 的 `feat/v1.0-router-chaos`（`dd91e69`），完整保留双方全部安全加固：
+    1. `alloy/embeddings.py`：统一最大嵌入维度常量 `MAX_EMBED_DIM = 16384`（兼容别名 `MAX_VECTOR_DIM`），同时保留 v0.3 的 `sanitize_for_embedding` 超长输入预截断与 v1.0 的缩放防溢出 `l2_normalize`、单位范数解码校验及跨批次模型维度一致性事务守卫；
+    2. `alloy/runners/ollama_http.py`：合并保留维度边界、`OverflowError` 捕获、有限浮点数校验与全零向量拦截；
+    3. `alloy/worktree.py`：在合并后全量联调中定位并修复 macOS Git（`NO_NSEC=1`）下 `shutil.copyfile` 重置临时索引副本 `mtime` 导致同秒等长文件修改偶发触发 racy-git 漏检的问题，统一升级为 `shutil.copy2` 并在三方回滚时还原原索引纳秒时间戳；
+    4. `docs/ARCHITECTURE.md` & `docs/SESSION_LOG.md`：完整保留第 8、9 节全部接口契约与历史实测记录；
+  - 合并验证通过后执行 `git worktree remove /Users/dream/Projects/alloy-v1-router`，确认 `git worktree list` 仅剩主目录 `/Users/dream/Projects/alloy`。
+- **HTTP API 挂载与生命周期加固（`alloy/server.py`）**：
+  - 按 `docs/ARCHITECTURE.md` 第 9.3 节新增 `GET /api/ledger/recommend`（支持 `category` 与 `bias=balanced|quality|speed|low_cost`，非法 `bias` 返回 `400`，无候选仍返回 `200`）；冷启动未建库时使用 `nullcontext(None)` 严格零创建数据库文件，已有库时以 `Storage(..., readonly=True)` 只读打开并复用 `probe_runners(force=False)` 快照；
+  - `/api/health` 版本号升级至 `1.0.0` 并同步改用只读连接读取嵌入缓存统计；修复 `AlloyHTTPServer.__init__` 端口占用异常早退时 `server_close()` 属性初始化顺序。
+- **Apple HIG「智能模型路由推荐卡片」集成（`web/`）**：
+  - 顶栏标题与版本徽章升级至 `v1.0`；在「效能账本」顶部新增 Apple HIG 分组卡片 **「智能模型路由推荐（Adaptive Model Router）」**，支持 iOS 分段控件实时切换 `均衡 / 质量优先 / 速度优先 / 低成本` 四种偏好并与当前类别筛选联动；
+  - 并排展示「主力推荐（Recommended）」与「UCB 探索挑战者（Challenger）」的模型名、运行器、推理强度（空值显示 `默认`）、综合得分进度条、Wilson 95% 胜率下界、样本数 + 置信度胶囊及实测遥测（`null` 显示 `暂无实测`）；样本 `< 3` 时展示柔和琥珀探索提示条；
+  - 新增 **「⚔️ 一键用推荐组合发起盲评」** 按钮，点击自动跳转盲评竞技场、展开创建面板并预填双候选配置（提交时仍保持后端随机洗牌盲测）。
+- **开源展示升级、全量 126 项测试与双主题浏览器实测**：
+  - 升级 `README.md` 至 `v1.0.0` 开源展示版（核心能力矩阵、Mermaid 系统拓扑图、`./start.command` 一键启动、CLI 速查手册与无风扇 Apple Silicon 设计哲学），全仓扫描确认零密钥、零个人隐私路径与零外网 CDN 链接；
+  - 在 `tests/test_server.py` 新增冷启动零写库、4 种策略偏好切换与未揭晓盲评零泄漏 3 项集成测试，运行全量测试 **126 项 100% 通过**，并连续复跑 3 轮 `tests/test_chaos_audit.py` 并发混沌审计全部零失败：
+
+```text
+$ PATH="/opt/homebrew/bin:/usr/local/bin:$PATH" python3 -m unittest discover -s tests -v
+Ran 126 tests in 40.404s
+
+OK
+```
+
+  - 真实浏览器双主题验收：内置 `webview_browser` 因宿主 Electron 环境返回 `ISOLATED_WORLD_UNAVAILABLE` 受阻后，使用本机 Google Chrome（`--headless=new` + CDP，`1440×980 @2x`）实测浅色/深色双主题下的智能路由推荐卡片、4 策略切换与「一键用推荐组合发起盲评」预填闭环，顶栏单行 `53px` 零挤压折行，生成 4 张高清截图逐张核验通过，全程 Console 错误数为 `0`。

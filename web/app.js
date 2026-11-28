@@ -1,4 +1,4 @@
-// Alloy Studio v0.2 主控逻辑（零外网依赖 ES6，覆盖多语言切片、盲评竞技场、DAG 流水线、项目记忆库与效能账本）
+// Alloy Studio v1.0 主控逻辑（零外网依赖 ES6，覆盖智能路由推荐、语义混合切片、盲评竞技场、DAG 流水线与项目记忆库）
 
 import {
   KIND_META,
@@ -100,6 +100,8 @@ const state = {
   ledgerCategory: "all",
   ledgerData: null,
   routeStatsData: null,
+  routerBias: "balanced",
+  routerRecommendation: null,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -2128,17 +2130,223 @@ function renderRouteStats(statsData) {
   `;
 }
 
+const ROUTER_BIAS_LABELS = {
+  balanced: "均衡",
+  quality: "质量优先",
+  speed: "速度优先",
+  low_cost: "低成本",
+};
+
+const ROUTER_TIER_META = {
+  reliable: { label: "高置信 (≥10)", cls: "tier-reliable" },
+  preliminary: { label: "初步参考 (3–9)", cls: "tier-preliminary" },
+  insufficient: { label: "样本不足 (<3)", cls: "tier-insufficient" },
+};
+
+function renderRouterSlotCard(cand, role) {
+  const isLeader = role === "leader";
+  const roleLabel = isLeader ? "主力推荐 · Recommended" : "UCB 探索挑战者 · Challenger";
+  const roleCls = isLeader ? "role-leader" : "role-challenger";
+  const cardCls = isLeader ? "leader-card" : "challenger-card";
+  if (!cand) {
+    return `
+      <div class="router-slot-card ${cardCls}">
+        <div class="router-slot-top">
+          <span class="router-role-badge ${roleCls}">${roleLabel}</span>
+        </div>
+        <div class="empty-mini">当前就绪运行器不足以生成该槽位候选，请检查顶栏运行器在线状态</div>
+      </div>
+    `;
+  }
+
+  const tm = ROUTER_TIER_META[cand.confidence_tier] || ROUTER_TIER_META.insufficient;
+  const effortStr = cand.reasoning_effort ? cand.reasoning_effort : "默认";
+  const scorePct = Math.max(4, Math.min(100, (Number(cand.score || 0) * 100)));
+  const scoreDisplay = `${(Number(cand.score || 0) * 100).toFixed(1)} 分`;
+  const wilsonDisplay = `${(Number(cand.wilson_win_low || 0) * 100).toFixed(1)}%`;
+  const passWinDisplay = `${(Number(cand.first_pass_rate || 0) * 100).toFixed(0)}% / ${(Number(cand.win_rate || 0) * 100).toFixed(0)}%`;
+  const ucbDisplay = `+${Number(cand.ucb_bonus || 0).toFixed(2)}`;
+  const scoreTitle = isLeader
+    ? `综合路由得分（UCB 探索项 ${ucbDisplay}）`
+    : `综合路由得分（挑战者 UCB 探索加成 ${ucbDisplay}）`;
+
+  const durStr = cand.avg_duration_ms !== null && cand.avg_duration_ms !== undefined
+    ? `${Math.round(Number(cand.avg_duration_ms)).toLocaleString()} ms`
+    : "暂无实测";
+  const tokStr = cand.avg_tokens !== null && cand.avg_tokens !== undefined
+    ? `${Math.round(Number(cand.avg_tokens)).toLocaleString()} tok`
+    : "暂无实测";
+  const costStr = cand.avg_est_cost_usd !== null && cand.avg_est_cost_usd !== undefined
+    ? `$${Number(cand.avg_est_cost_usd).toFixed(4)}`
+    : "暂无实测";
+
+  return `
+    <div class="router-slot-card ${cardCls}">
+      <div class="router-slot-top">
+        <div>
+          <span class="router-role-badge ${roleCls}">${roleLabel}</span>
+          <h4 class="router-model-title">${escapeHtml(cand.model_name)}</h4>
+        </div>
+        <span class="tier-pill ${tm.cls}">${tm.label}</span>
+      </div>
+
+      <div class="router-spec-chips">
+        <span class="meta-tag mono">${escapeHtml(cand.runner_type)}</span>
+        <span class="meta-tag mono">推理强度：${escapeHtml(effortStr)}</span>
+        <span class="meta-tag mono">样本 n=${Number(cand.sample_count || 0)}（全局 ${Number(cand.global_model_count || 0)}）</span>
+      </div>
+
+      <div>
+        <div class="router-score-row">
+          <span class="router-score-label">${escapeHtml(scoreTitle)}</span>
+          <span class="router-score-val mono">${scoreDisplay}</span>
+        </div>
+        <div class="router-score-track">
+          <div class="router-score-fill" style="width: ${scorePct.toFixed(1)}%"></div>
+        </div>
+      </div>
+
+      <div class="router-metrics-grid">
+        <div class="router-metric-box">
+          <span>Wilson 胜率下界</span>
+          <strong class="mono accent-indigo">${wilsonDisplay}</strong>
+        </div>
+        <div class="router-metric-box">
+          <span>一次通过 / 后验胜率</span>
+          <strong class="mono accent-emerald">${passWinDisplay}</strong>
+        </div>
+        <div class="router-metric-box">
+          <span>速度 / 资源效率</span>
+          <strong class="mono">${Math.round((cand.latency_efficiency || 0) * 100)}% / ${Math.round((cand.resource_efficiency || 0) * 100)}%</strong>
+        </div>
+      </div>
+
+      <div class="router-telemetry-strip mono">
+        <span>均耗：${escapeHtml(durStr)}</span>
+        <span>均 Token：${escapeHtml(tokStr)}</span>
+        <span>均成本：${escapeHtml(costStr)}</span>
+      </div>
+    </div>
+  `;
+}
+
+function renderRouterRecommendation(rec) {
+  state.routerRecommendation = rec;
+  const scopeTag = $("router-scope-tag");
+  const banner = $("router-rationale-banner");
+  const bannerIcon = $("router-banner-icon");
+  const bannerText = $("router-rationale-text");
+  const pairGrid = $("router-pair-grid");
+  const launchBtn = $("btn-launch-recommended-arena");
+  if (!pairGrid || !banner || !bannerText) return;
+
+  const biasKey = rec?.bias || state.routerBias || "balanced";
+  document.querySelectorAll("#router-bias-tabs [data-bias]").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.bias === biasKey);
+  });
+
+  if (scopeTag) {
+    const catName = rec?.task_category || (state.ledgerCategory !== "all" ? state.ledgerCategory : "全局综合");
+    scopeTag.textContent = `范围：${catName} · 策略：${ROUTER_BIAS_LABELS[biasKey] || biasKey}`;
+  }
+
+  const explore = Boolean(rec?.exploration_recommended);
+  banner.classList.toggle("exploration-mode", explore);
+  banner.classList.toggle("confident-mode", !explore && Boolean(rec?.recommended));
+  if (bannerIcon) {
+    bannerIcon.textContent = explore ? "⚠" : "✓";
+  }
+  bannerText.textContent = rec?.rationale || "已完成路由评估。";
+
+  pairGrid.innerHTML = [
+    renderRouterSlotCard(rec?.recommended || null, "leader"),
+    renderRouterSlotCard(rec?.challenger || null, "challenger"),
+  ].join("");
+
+  if (launchBtn) {
+    launchBtn.disabled = !(rec?.recommended && rec?.challenger);
+  }
+}
+
+function buildRecommendQuery() {
+  const params = new URLSearchParams();
+  params.set("bias", state.routerBias || "balanced");
+  if (state.ledgerCategory && state.ledgerCategory !== "all") {
+    params.set("category", state.ledgerCategory);
+  }
+  return `?${params.toString()}`;
+}
+
+async function loadRouterRecommendation() {
+  try {
+    const rec = await apiFetch(`/api/ledger/recommend${buildRecommendQuery()}`);
+    renderRouterRecommendation(rec);
+  } catch (err) {
+    showToast(`获取智能路由推荐失败：${err.message}`, "error");
+  }
+}
+
+function launchRecommendedArena() {
+  const rec = state.routerRecommendation;
+  if (!rec?.recommended || !rec?.challenger) {
+    showToast("当前至少需要主力推荐与挑战者两个候选才能发起同题盲评", "error");
+    return;
+  }
+  const leader = rec.recommended;
+  const challenger = rec.challenger;
+
+  switchView("arena");
+  const drawer = $("arena-create-drawer");
+  if (drawer) drawer.hidden = false;
+
+  document.querySelectorAll("[data-action='apply-combo-preset']").forEach((btn) => {
+    btn.classList.remove("active");
+  });
+
+  const targetCat = rec.task_category || (state.ledgerCategory !== "all" ? state.ledgerCategory : null);
+  const catSel = $("arena-category");
+  if (targetCat && catSel) {
+    const exists = Array.from(catSel.options).some((opt) => opt.value === targetCat);
+    if (!exists) {
+      const opt = document.createElement("option");
+      opt.value = targetCat;
+      opt.textContent = targetCat;
+      catSel.appendChild(opt);
+    }
+    catSel.value = targetCat;
+  }
+
+  [
+    [1, leader],
+    [2, challenger],
+  ].forEach(([idx, spec]) => {
+    const runnerSel = $(`spec-runner-${idx}`);
+    if (runnerSel) {
+      runnerSel.value = spec.runner_type;
+      syncSlotSpecControls(idx, spec.model_name, spec.reasoning_effort || "");
+    }
+  });
+
+  drawer?.scrollIntoView({ behavior: "smooth", block: "start" });
+  showToast(
+    `已填入主力「${leader.model_name}」与挑战者「${challenger.model_name}」（提交时自动随机洗牌盲测）`,
+    "success"
+  );
+}
+
 async function loadLedgerSummary() {
   try {
     const q = state.ledgerCategory && state.ledgerCategory !== "all"
       ? `?category=${encodeURIComponent(state.ledgerCategory)}`
       : "";
-    const [data, statsData] = await Promise.all([
+    const [data, statsData, recData] = await Promise.all([
       apiFetch(`/api/ledger/summary${q}`),
       apiFetch(`/api/ledger/stats${q}`),
+      apiFetch(`/api/ledger/recommend${buildRecommendQuery()}`),
     ]);
     renderLedger(data);
     renderRouteStats(statsData);
+    renderRouterRecommendation(recData);
   } catch (err) {
     showToast(`加载效能账本失败：${err.message}`, "error");
   }
@@ -2619,6 +2827,17 @@ function bindEvents() {
     } else if (action === "filter-ledger-category") {
       state.ledgerCategory = target.dataset.category;
       await loadLedgerSummary();
+    } else if (action === "set-router-bias") {
+      const nextBias = target.dataset.bias || "balanced";
+      if (state.routerBias !== nextBias) {
+        state.routerBias = nextBias;
+        document.querySelectorAll("#router-bias-tabs [data-bias]").forEach((btn) => {
+          btn.classList.toggle("active", btn.dataset.bias === nextBias);
+        });
+        await loadRouterRecommendation();
+      }
+    } else if (action === "launch-recommended-arena") {
+      launchRecommendedArena();
     }
   });
 }

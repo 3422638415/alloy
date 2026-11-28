@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Alloy Studio v0.3 — 跨模型编排、语义切片与盲评中枢</title>
+  <title>Alloy Studio v1.0 — 跨模型智能路由、语义切片与盲评中枢</title>
   <script>
     (function () {
       try {
@@ -45,7 +45,7 @@
       <div class="brand-copy">
         <div class="brand-title-row">
           <span class="brand-name">Alloy</span>
-          <span class="brand-version">v0.3</span>
+          <span class="brand-version">v1.0</span>
           <span class="loopback-pill" title="安全策略：仅绑定本地回环地址 127.0.0.1">
             <svg width="10" height="10" viewBox="0 0 16 16" fill="none"><rect x="3" y="7" width="10" height="7" rx="1.8" stroke="currentColor" stroke-width="1.6"/><path d="M5.2 7V5a2.8 2.8 0 015.6 0v2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
             127.0.0.1
@@ -696,18 +696,51 @@
       </div>
     </section>
 
-    <!-- 视图 5：模型效能与成本账本（含 v0.3 路由统计准备度） -->
+    <!-- 视图 5：模型效能与成本账本（含 v1.0 智能模型路由推荐与准备度） -->
     <section class="view-panel" id="view-ledger" role="tabpanel" aria-labelledby="tab-ledger" hidden>
       <div class="panel ledger-header-bar">
         <div>
-          <h2 class="panel-title">模型效能与路由准备度账本</h2>
-          <p class="panel-desc">仅统计已完成盲评揭晓的真实评测记录，量化一次通过率、胜率、延迟与样本置信度</p>
+          <h2 class="panel-title">模型效能与智能路由账本</h2>
+          <p class="panel-desc">仅统计已完成盲评揭晓的真实评测记录，量化一次通过率、Wilson 胜率下界、延迟成本与样本置信度</p>
         </div>
         <div class="ledger-controls">
           <div class="category-pills" id="ledger-category-pills" role="group" aria-label="按任务类别筛选">
             <button type="button" class="cat-pill active" data-category="all">全部类别</button>
           </div>
           <button type="button" class="btn btn-secondary btn-sm" id="btn-refresh-ledger">刷新账本</button>
+        </div>
+      </div>
+
+      <!-- v1.0 Apple HIG 分组卡片｜智能模型路由推荐 -->
+      <div class="panel router-recommend-card ios-sheet-card" id="ledger-recommend-card">
+        <div class="router-card-header">
+          <div>
+            <div class="router-title-row">
+              <h3 class="panel-title">智能模型路由推荐（Adaptive Model Router）</h3>
+              <span class="meta-tag" id="router-scope-tag">范围：全局综合</span>
+            </div>
+            <p class="panel-desc">基于已揭晓盲评账本的 Beta(1,1) 后验、Wilson 95% 胜率下界与 UCB 探索加成实时计算双候选组合</p>
+          </div>
+          <div class="router-controls">
+            <div class="segmented-mini router-bias-segmented" id="router-bias-tabs" role="group" aria-label="智能路由策略偏好">
+              <button type="button" class="seg-btn active" data-action="set-router-bias" data-bias="balanced">均衡</button>
+              <button type="button" class="seg-btn" data-action="set-router-bias" data-bias="quality">质量优先</button>
+              <button type="button" class="seg-btn" data-action="set-router-bias" data-bias="speed">速度优先</button>
+              <button type="button" class="seg-btn" data-action="set-router-bias" data-bias="low_cost">低成本</button>
+            </div>
+            <button type="button" class="btn btn-primary btn-sm" id="btn-launch-recommended-arena" data-action="launch-recommended-arena" disabled>
+              <span>⚔️ 一键用推荐组合发起盲评</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="router-rationale-banner" id="router-rationale-banner">
+          <span class="router-banner-icon" id="router-banner-icon">●</span>
+          <span id="router-rationale-text">正在读取本机就绪运行器与历史盲评账本生成推荐方案…</span>
+        </div>
+
+        <div class="router-pair-grid" id="router-pair-grid">
+          <div class="empty-mini" style="grid-column: 1 / -1">正在计算主力推荐与 UCB 探索挑战者…</div>
         </div>
       </div>
 

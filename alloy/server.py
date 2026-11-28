@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+from contextlib import nullcontext
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import ipaddress
@@ -28,6 +29,7 @@ from .models import EFFORTS, FACT_CATEGORIES, Section, SliceRequest, SlotSpec
 from .pipeline import Pipeline
 from .pipeline_models import template as pipeline_template
 from .process import git, repo_root
+from .router import ModelRouter, WEIGHTS
 from .slicer import DEFINITIONS, first_line, load_multilang_sources, load_sources, build_slice
 from .storage import DATA_DIR, Storage
 from .worktree import safe_child_path
@@ -534,7 +536,6 @@ class AlloyHTTPServer(ThreadingHTTPServer):
         web_dir: Path,
         health_probe: Callable[[Path], dict[str, Any]] | None = None,
     ):
-        super().__init__(server_address, handler_cls)
         self.data_dir = Path(data_dir).resolve()
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.db_path = self.data_dir / "alloy.db"
@@ -546,6 +547,7 @@ class AlloyHTTPServer(ThreadingHTTPServer):
         self._owned_pipelines: set[str] = set()
         self._health_lock = threading.Lock()
         self._health_cache: tuple[float, dict[str, Any]] | None = None
+        super().__init__(server_address, handler_cls)
 
     def create_run(self, db, *args, **kwargs):
         with self._dispatch_lock:
@@ -789,16 +791,16 @@ class AlloyRequestHandler(BaseHTTPRequestHandler):
             ollama_info = runners_info.get("ollama_http") or {}
             bge_ready = bool(ollama_info.get("available") and ollama_info.get("has_bge"))
             cache_stats = {"entries": 0, "total_bytes": 0, "models": []}
-            if self.server.db_path.is_file():
+            if self.server.db_path.is_file() and self.server.db_path.stat().st_size > 0:
                 try:
-                    with Storage(self.server.db_path) as db:
+                    with Storage(self.server.db_path, readonly=True) as db:
                         cache_stats = db.embedding_cache_stats()
                 except Exception:
                     pass
             self._send_json(HTTPStatus.OK, {
                 "status": "ok",
                 "service": "alloy",
-                "version": "0.3.0",
+                "version": "1.0.0",
                 "host": host,
                 "port": port,
                 "default_repo": str(PROJECT_ROOT),
@@ -1322,6 +1324,35 @@ class AlloyRequestHandler(BaseHTTPRequestHandler):
                     "policy_note": "样本数 < 3 标记为 insufficient（样本不足，不作自动路由推荐），3–9 为 preliminary，≥ 10 为 reliable。",
                 },
             })
+            return
+
+        if clean_path == "/api/ledger/recommend":
+            if method != "GET":
+                raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method_not_allowed", "仅支持 GET /api/ledger/recommend")
+            raw_cat = query.get("category", [None])[0]
+            if isinstance(raw_cat, str) and (len(raw_cat) > 200 or "\x00" in raw_cat):
+                raise ApiError(HTTPStatus.BAD_REQUEST, "bad_request", "任务类别参数超出长度上限或包含非法控制字符")
+            cat_filter = None if raw_cat in (None, "", "all") else raw_cat.strip() or None
+            raw_bias = query.get("bias", ["balanced"])[0]
+            if not isinstance(raw_bias, str) or "\x00" in raw_bias:
+                raise ApiError(HTTPStatus.BAD_REQUEST, "bad_request", "路由偏好参数无效")
+            bias = raw_bias.strip() or "balanced"
+            if bias not in WEIGHTS:
+                raise ApiError(
+                    HTTPStatus.BAD_REQUEST,
+                    "bad_request",
+                    f"不支持的路由偏好：{bias}（可选：{', '.join(WEIGHTS)}）",
+                )
+            has_db = self.server.db_path.is_file() and self.server.db_path.stat().st_size > 0
+            runners_snapshot = self.server.probe_runners(force=False)
+            conn_ctx = Storage(self.server.db_path, readonly=True) if has_db else nullcontext(None)
+            with conn_ctx as db:
+                rec = ModelRouter(db).recommend(
+                    cat_filter,
+                    bias=bias,
+                    available_runners=runners_snapshot,
+                )
+            self._send_json(HTTPStatus.OK, rec)
             return
 
         raise ApiError(HTTPStatus.NOT_FOUND, "not_found", f"未找到 API 路由：{path}")

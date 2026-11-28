@@ -915,7 +915,7 @@ class ServerIntegrationTests(RepositoryTest):
         }):
             code, health, _ = self.request("GET", "/api/health?refresh=1")
             self.assertEqual(code, 200)
-            self.assertEqual(health["version"], "0.3.0")
+            self.assertEqual(health["version"], "1.0.0")
             self.assertTrue(health["semantic_search"]["ready"])
             self.assertEqual(health["semantic_search"]["model"], "bge-m3:latest")
 
@@ -1074,5 +1074,198 @@ class ServerIntegrationTests(RepositoryTest):
         )
         self.assertNotEqual(bad_port_proc.returncode, 0)
         self.assertIn("ALLOY_PORT", bad_port_proc.stderr)
+
+    def test_v10_cold_start_recommend_is_strictly_readonly_and_validates_params(self):
+        # 1) 全空 data_dir 冷启动请求 /api/health 与 /api/ledger/recommend：零数据库文件创建（零写库副作用）
+        cold_data = self.root / "cold_start_data"
+        mock_probe = lambda _d: {
+            "codex_cli": {"available": True, "models": ["gpt-6.2-sol"], "detail": "ok"},
+            "ollama_http": {"available": True, "models": ["qwen3.5:9b", "bge-m3:latest"], "has_qwen": True, "has_bge": True, "detail": "ok"},
+            "handoff_pack": {"available": True, "models": ["Gemini 4 Carbon"], "detail": "ok"},
+        }
+        cold_httpd = create_server(
+            host="127.0.0.1",
+            port=0,
+            data_dir=cold_data,
+            web_dir=WEB_DIR,
+            health_probe=mock_probe,
+        )
+        ch, cp = cold_httpd.server_address[:2]
+        cold_t = threading.Thread(target=cold_httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        cold_t.start()
+        try:
+            with self.opener.open(f"http://{ch}:{cp}/api/health", timeout=10) as resp:
+                h_body = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(h_body["version"], "1.0.0")
+
+            with self.opener.open(f"http://{ch}:{cp}/api/ledger/recommend", timeout=10) as resp:
+                rec = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(rec["bias"], "balanced")
+                self.assertTrue(rec["exploration_recommended"])
+                self.assertIsNotNone(rec["recommended"])
+                self.assertIsNotNone(rec["challenger"])
+                cand_models = {c["model_name"] for c in rec["candidates"]}
+                self.assertNotIn("bge-m3:latest", cand_models)
+                self.assertIn("qwen3.5:9b", cand_models)
+
+            # 严禁在冷启动只读路由推荐后创建 alloy.db
+            self.assertFalse((cold_data / "alloy.db").exists())
+
+            # 非法 bias 返回 400 Bad Request，非 GET 返回 405
+            try:
+                self.opener.open(f"http://{ch}:{cp}/api/ledger/recommend?bias=invalid_strategy", timeout=5)
+                self.fail("预期非法 bias 应返回 400")
+            except urllib.error.HTTPError as err:
+                try:
+                    self.assertEqual(err.code, 400)
+                    err_json = json.loads(err.read().decode("utf-8"))
+                    self.assertEqual(err_json["error"]["code"], "bad_request")
+                finally:
+                    err.close()
+
+            post_req = urllib.request.Request(f"http://{ch}:{cp}/api/ledger/recommend", data=b"{}", method="POST")
+            try:
+                self.opener.open(post_req, timeout=5)
+                self.fail("预期 POST /api/ledger/recommend 应返回 405")
+            except urllib.error.HTTPError as err:
+                try:
+                    self.assertEqual(err.code, 405)
+                finally:
+                    err.close()
+        finally:
+            cold_httpd.shutdown()
+            cold_httpd.server_close()
+            cold_t.join(timeout=3)
+
+        # 2) 当全部运行器离线不可用时，仍返回 200 OK 且 recommended 为 None（不返回 404/500）
+        empty_httpd = create_server(
+            host="127.0.0.1",
+            port=0,
+            data_dir=self.root / "offline_data",
+            web_dir=WEB_DIR,
+            health_probe=lambda _d: {
+                "codex_cli": {"available": False, "models": []},
+                "ollama_http": {"available": False, "models": []},
+                "handoff_pack": {"available": False, "models": []},
+            },
+        )
+        eh, ep = empty_httpd.server_address[:2]
+        empty_t = threading.Thread(target=empty_httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        empty_t.start()
+        try:
+            with self.opener.open(f"http://{eh}:{ep}/api/ledger/recommend", timeout=10) as resp:
+                empty_rec = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(resp.status, 200)
+                self.assertIsNone(empty_rec["recommended"])
+                self.assertEqual(empty_rec["candidates"], [])
+        finally:
+            empty_httpd.shutdown()
+            empty_httpd.server_close()
+            empty_t.join(timeout=3)
+
+    def test_v10_recommend_all_four_biases_and_category_filtering(self):
+        from alloy.models import ArenaRun, CandidateSlot, LedgerEntry
+        from alloy.storage import Storage
+
+        def seed_obs(db, model, *, runner, category, effort=None, verdict="win", passed=True, ms=1000, tokens=1000, cost=None):
+            run = ArenaRun(str(self.repo), "base", "路由测试", "", ["true"], task_category=category, revealed=True)
+            slot = CandidateSlot(run.id, "slot_a", runner, model, "", "", reasoning_effort=effort)
+            entry = LedgerEntry(run.id, slot.id, category, runner, model, passed, 0, ms, tokens, cost, verdict)
+            with db.transaction():
+                db.save_run(run)
+                db.save_candidate(slot)
+                db.save_entry(entry)
+
+        with Storage(self.data / "alloy.db") as db:
+            # 高胜率高耗时付费候选：gpt-6.2-astra (12 连胜，慢且贵)
+            for _ in range(12):
+                seed_obs(
+                    db, "gpt-6.2-astra", runner="codex_cli", category="修复", effort="high",
+                    verdict="win", passed=True, ms=28000, tokens=18000, cost=0.35,
+                )
+            # 极速零成本本地候选：qwen3.5:9b (12 局 5 胜 7 负，极快且零成本)
+            for idx in range(12):
+                seed_obs(
+                    db, "qwen3.5:9b", runner="ollama_http", category="修复", effort=None,
+                    verdict="win" if idx < 5 else "loss", passed=idx < 8, ms=180, tokens=420, cost=0.0,
+                )
+            # 少样本桌面交接挑战者：Gemini 4 Carbon (2 局全胜 -> UCB 探索加成)
+            for _ in range(2):
+                seed_obs(
+                    db, "Gemini 4 Carbon", runner="handoff_pack", category="修复", effort=None,
+                    verdict="win", passed=True, ms=4500, tokens=None, cost=None,
+                )
+
+        with patch.object(self.httpd, "_probe_fn", return_value={
+            "codex_cli": {"available": True, "models": ["gpt-6.2-astra"]},
+            "ollama_http": {"available": True, "models": ["qwen3.5:9b"]},
+            "handoff_pack": {"available": True, "models": ["Gemini 4 Carbon"]},
+        }):
+            self.request("GET", "/api/health?refresh=1")
+
+            results = {}
+            for bias in ("balanced", "quality", "speed", "low_cost"):
+                code, rec, _ = self.request("GET", f"/api/ledger/recommend?category={quote('修复')}&bias={bias}")
+                self.assertEqual(code, 200)
+                self.assertEqual(rec["bias"], bias)
+                self.assertEqual(rec["task_category"], "修复")
+                self.assertIsNotNone(rec["recommended"])
+                self.assertIsNotNone(rec["challenger"])
+                self.assertNotEqual(
+                    (rec["recommended"]["runner_type"], rec["recommended"]["model_name"]),
+                    (rec["challenger"]["runner_type"], rec["challenger"]["model_name"]),
+                )
+                results[bias] = rec
+
+            # quality 偏好必须优先选择 12 连胜高置信的 gpt-6.2-astra；挑战者样本 n=2 (<3) 时触发探索建议
+            self.assertEqual(results["quality"]["recommended"]["model_name"], "gpt-6.2-astra")
+            self.assertEqual(results["quality"]["recommended"]["confidence_tier"], "reliable")
+            self.assertEqual(results["quality"]["challenger"]["model_name"], "Gemini 4 Carbon")
+            self.assertTrue(results["quality"]["exploration_recommended"])
+
+            # speed 与 low_cost 偏好必须转向极速零成本的本地 qwen3.5:9b
+            self.assertEqual(results["speed"]["recommended"]["model_name"], "qwen3.5:9b")
+            self.assertEqual(results["low_cost"]["recommended"]["model_name"], "qwen3.5:9b")
+
+            # 补充 Gemini 4 Carbon 样本至 n=4 (>=3) 后，主力与挑战者均 >=3 局，exploration_recommended 应转为 False
+            with Storage(self.data / "alloy.db") as db:
+                for _ in range(2):
+                    seed_obs(
+                        db, "Gemini 4 Carbon", runner="handoff_pack", category="修复", effort=None,
+                        verdict="win", passed=True, ms=4500, tokens=None, cost=None,
+                    )
+            code, mature_rec, _ = self.request("GET", f"/api/ledger/recommend?category={quote('修复')}&bias=quality")
+            self.assertEqual(code, 200)
+            self.assertFalse(mature_rec["exploration_recommended"])
+
+    def test_v10_recommend_never_leaks_unrevealed_arena_identities(self):
+        # 创建尚未揭晓（未执行 decide）的盲评轮次，核验 /api/ledger/recommend 绝对不泄露其模型名或推理强度
+        code, secret_run, _ = self.request(
+            "POST",
+            "/api/arena/runs",
+            {
+                "repo_path": str(self.repo),
+                "targets": ["calc.py:add"],
+                "title": "未揭晓盲评隐私隔离测试",
+                "prompt": "验证未揭晓对局零泄漏",
+                "category": "安全验证",
+                "test_cmd": ["true"],
+                "models": ["TopSecret-Blind-Alpha", "TopSecret-Blind-Beta"],
+            },
+        )
+        self.assertEqual(code, 201)
+        rid = secret_run["id"]
+        self.request("POST", f"/api/arena/runs/{rid}/candidates/slot_a/collect")
+        self.request("POST", f"/api/arena/runs/{rid}/candidates/slot_b/collect")
+
+        code, rec, _ = self.request("GET", f"/api/ledger/recommend?category={quote('安全验证')}&bias=balanced")
+        self.assertEqual(code, 200)
+        serialized = json.dumps(rec, ensure_ascii=False)
+        self.assertNotIn("TopSecret-Blind-Alpha", serialized)
+        self.assertNotIn("TopSecret-Blind-Beta", serialized)
+        self.request("POST", f"/api/arena/runs/{rid}/cleanup")
+
 
 
