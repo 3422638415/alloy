@@ -78,15 +78,15 @@ function computeLayout(nodes, edges, entryId) {
   if (isDefaultTopology) {
     return {
       coords: {
-        slice: { x: 26, y: 34 },
-        implement: { x: 214, y: 34 },
-        test: { x: 402, y: 34 },
-        review: { x: 590, y: 34 },
-        completed: { x: 778, y: 34 },
-        fix: { x: 402, y: 158 },
+        slice: { x: 24, y: 34 },
+        implement: { x: 250, y: 34 },
+        test: { x: 476, y: 34 },
+        review: { x: 702, y: 34 },
+        completed: { x: 928, y: 34 },
+        fix: { x: 476, y: 180 },
       },
-      width: 948,
-      height: 248,
+      width: 1108,
+      height: 274,
     };
   }
 
@@ -120,13 +120,13 @@ function computeLayout(nodes, edges, entryId) {
   for (const [col, list] of columns.entries()) {
     maxRows = Math.max(maxRows, list.length);
     list.forEach((id, rowIdx) => {
-      coords[id] = { x: 26 + col * 186, y: 34 + rowIdx * 116 };
+      coords[id] = { x: 24 + col * 226, y: 34 + rowIdx * 136 };
     });
   }
   return {
     coords,
-    width: Math.max(760, (maxCol + 1) * 186 + 40),
-    height: Math.max(140, 50 + maxRows * 116),
+    width: Math.max(820, (maxCol + 1) * 226 + 40),
+    height: Math.max(160, 60 + maxRows * 136),
   };
 }
 
@@ -185,8 +185,8 @@ export function renderPipelineDagSvg(run, selectedNodeId = null) {
   }
 
   const { coords, width, height } = computeLayout(nodes, edges, def.entry || "slice");
-  const nodeW = 144;
-  const nodeH = 68;
+  const nodeW = 156;
+  const nodeH = 70;
 
   const edgePaths = edges.map((edge) => {
     const a = coords[edge.from];
@@ -200,6 +200,7 @@ export function renderPipelineDagSvg(run, selectedNodeId = null) {
     let d = "";
     let labelX = 0;
     let labelY = 0;
+    let labelAnchor = "middle";
 
     if (Math.abs(a.y - b.y) < 10 && b.x > a.x) {
       const x1 = a.x + nodeW;
@@ -208,35 +209,48 @@ export function renderPipelineDagSvg(run, selectedNodeId = null) {
       const y2 = b.y + nodeH / 2;
       d = `M ${x1} ${y1} L ${x2} ${y2}`;
       labelX = (x1 + x2) / 2;
-      labelY = y1 - 8;
-    } else if (isRetryBackEdge) {
-      const x1 = a.x + nodeW * 0.62;
+      labelY = y1 - 10;
+    } else if (isRetryBackEdge && edge.from === "review") {
+      const x1 = a.x + nodeW * 0.5;
       const y1 = a.y + nodeH;
-      const x2 = b.x + (edge.from === "review" ? nodeW : nodeW * 0.35);
-      const y2 = edge.from === "review" ? b.y + nodeH * 0.5 : b.y - 5;
-      const cy = (y1 + y2) / 2 + 14;
-      d = edge.from === "review"
-        ? `M ${x1} ${y1} C ${x1} ${b.y + nodeH * 0.5}, ${x2 + 34} ${b.y + nodeH * 0.5}, ${x2 + 5} ${y2}`
-        : `M ${x1} ${y1} C ${x1} ${cy}, ${x2} ${cy - 18}, ${x2} ${y2}`;
-      labelX = (x1 + x2) / 2 + (edge.from === "review" ? 20 : 12);
-      labelY = (y1 + y2) / 2 + (edge.from === "review" ? 16 : 4);
+      const x2 = b.x + nodeW + 6;
+      const y2 = b.y + nodeH * 0.5;
+      d = `M ${x1} ${y1} C ${x1} ${y2}, ${x2 + 86} ${y2}, ${x2} ${y2}`;
+      labelX = (x1 + x2) / 2 + 26;
+      labelY = y2 + 17;
+    } else if (isRetryBackEdge) {
+      // 右侧独立回退通道（与左侧 fix -> test 返回弧线彻底分离）
+      const x1 = a.x + nodeW * 0.76;
+      const y1 = a.y + nodeH;
+      const x2 = b.x + nodeW * 0.76;
+      const y2 = b.y - 6;
+      const midY = (y1 + y2) / 2;
+      const ctrlX = Math.max(x1, x2) + 18;
+      d = `M ${x1} ${y1} C ${ctrlX} ${midY - 8}, ${ctrlX} ${midY + 8}, ${x2} ${y2}`;
+      labelX = ctrlX + 7;
+      labelY = midY + 4;
+      labelAnchor = "start";
     } else if (isReturnFromFix) {
-      const x1 = a.x + nodeW * 0.25;
+      // 左侧独立返回通道，标签右对齐置于弧线外侧空白区
+      const x1 = a.x + nodeW * 0.24;
       const y1 = a.y;
-      const x2 = b.x + nodeW * 0.25;
-      const y2 = b.y + nodeH + 5;
-      d = `M ${x1} ${y1} C ${x1 - 24} ${(y1 + y2) / 2}, ${x2 - 24} ${(y1 + y2) / 2}, ${x2} ${y2}`;
-      labelX = x1 - 28;
-      labelY = (y1 + y2) / 2 + 3;
+      const x2 = b.x + nodeW * 0.24;
+      const y2 = b.y + nodeH + 6;
+      const midY = (y1 + y2) / 2;
+      const ctrlX = Math.min(x1, x2) - 18;
+      d = `M ${x1} ${y1} C ${ctrlX} ${midY + 8}, ${ctrlX} ${midY - 8}, ${x2} ${y2}`;
+      labelX = ctrlX - 7;
+      labelY = midY + 4;
+      labelAnchor = "end";
     } else {
       const x1 = a.x + nodeW;
       const y1 = a.y + nodeH / 2;
-      const x2 = b.x;
+      const x2 = b.x - 6;
       const y2 = b.y + nodeH / 2;
       const mx = (x1 + x2) / 2;
       d = `M ${x1} ${y1} C ${mx} ${y1}, ${mx} ${y2}, ${x2} ${y2}`;
       labelX = mx;
-      labelY = (y1 + y2) / 2 - 6;
+      labelY = (y1 + y2) / 2 - 9;
     }
 
     const stroke = isRetryBackEdge
@@ -251,7 +265,7 @@ export function renderPipelineDagSvg(run, selectedNodeId = null) {
     return `
       <g>
         <path d="${d}" fill="none" stroke="${stroke}" stroke-width="${edgeRetryUsed > 0 ? 1.9 : 1.45}" ${dash} marker-end="${marker}" />
-        <text x="${labelX}" y="${labelY}" text-anchor="middle" fill="${isRetryBackEdge ? "var(--ios-orange)" : "var(--dag-edge-label)"}" font-size="10" font-weight="500" font-family="SF Mono, ui-monospace, monospace">${escapeHtml(caption)}</text>
+        <text x="${labelX}" y="${labelY}" text-anchor="${labelAnchor}" fill="${isRetryBackEdge ? "var(--ios-orange)" : "var(--dag-edge-label)"}" font-size="9.5" font-weight="500" font-family="SF Mono, ui-monospace, monospace">${escapeHtml(caption)}</text>
       </g>
     `;
   }).join("");
@@ -272,10 +286,13 @@ export function renderPipelineDagSvg(run, selectedNodeId = null) {
     const isCurrent = run.current_node === n.id;
     const isPulsing = isCurrent && (run.status === "running" || run.status === "queued");
 
+    const modelShort = (n.model_name || "").length > 15
+      ? `${(n.model_name || "").slice(0, 14)}…`
+      : (n.model_name || "");
     const runnerCaption = n.id === "completed"
       ? "目标达成"
       : n.runner_type
-        ? `${n.runner_type === "handoff_pack" ? "人工交接" : n.runner_type === "ollama_http" ? "Ollama" : "Codex"} · ${(n.model_name || "").slice(0, 11)}`
+        ? `${n.runner_type === "handoff_pack" ? "交接" : n.runner_type === "ollama_http" ? "Ollama" : "Codex"} · ${modelShort}`
         : meta.sub;
 
     const retryPill = stageRetries > 0
