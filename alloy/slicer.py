@@ -8,7 +8,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .models import Section, SlicePack, SliceRequest
-from .process import git, repo_root
+from concurrent.futures import CancelledError
+
+from .process import cancel_scope, git, repo_root
 
 DEFINITIONS = (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
 SKIP = {".git", ".alloy_worktrees", ".venv", "venv", "__pycache__", "node_modules",
@@ -135,6 +137,12 @@ class Source(ast.NodeVisitor):
         return "".join(self.lines[start - 1:end]).rstrip("\r\n")
 
 
+def _check_cancel():
+    event = cancel_scope.get()
+    if event and event.is_set():
+        raise CancelledError
+
+
 def load_sources(root):
     sources, warnings = {}, []
     for folder, dirs, files in os.walk(root):
@@ -142,6 +150,7 @@ def load_sources(root):
         dirs[:] = sorted(d for d in dirs if d not in SKIP and not (parent / d).is_symlink()
                           and not (parent / d / ".git").exists())
         for name in sorted(files):
+            _check_cancel()
             path = parent / name
             if not name.endswith(".py") or path.is_symlink() or not path.is_file():
                 continue
@@ -165,6 +174,7 @@ def build_slice(request: SliceRequest) -> SlicePack:
     sources, warnings = load_sources(root)
     symbols, classes = {}, set()
     for source in sources.values():
+        _check_cancel()
         for scope in source.defs:
             key = ".".join(filter(None, (source.module, *scope)))
             symbols[key] = (source.path, scope)
@@ -205,6 +215,7 @@ def build_slice(request: SliceRequest) -> SlicePack:
     dependencies, callers, tests = {}, {}, {}
     test_names = {pattern.format(Path(rel).stem) for rel in ranges for pattern in ("test_{}", "{}_test")}
     for source in sources.values():
+        _check_cancel()
         is_test = Path(source.path).name.startswith("test_") or source.path.endswith("_test.py")
         related = Path(source.path).stem in test_names
         for call in source.calls:

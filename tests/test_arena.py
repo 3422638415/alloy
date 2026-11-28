@@ -29,7 +29,7 @@ class ArenaTests(RepositoryTest):
         with closing(sqlite3.connect(self.data / "alloy.db")) as conn:
             self.assertEqual(conn.execute("pragma journal_mode").fetchone()[0], "wal")
             self.assertEqual({r[0] for r in conn.execute("select name from sqlite_master where type='table'")},
-                             {"slices", "arena_runs", "arena_candidates", "ledger_entries"})
+                             {"slices", "arena_runs", "arena_candidates", "ledger_entries", "pipeline_runs", "pipeline_steps"})
 
     def test_blind_collect_retry_decide_patch_cleanup_and_ledger(self):
         self.write("main.py", "# 主工作区草稿\n")

@@ -10,6 +10,8 @@ from pathlib import Path
 from alloy import runners
 from alloy.arena import Arena, SLOTS
 from alloy.models import EFFORTS, SliceRequest, SlotSpec
+from alloy.pipeline import Pipeline
+from alloy.pipeline_models import template
 from alloy.server import serve_forever
 from alloy.slicer import build_slice
 from alloy.storage import DATA_DIR, Storage
@@ -73,6 +75,22 @@ def arguments():
     cleanup.add_argument("run_id", help="轮次标识")
     groups.add_parser("ledger", help="查询效能账本").add_subparsers(
         dest="action", required=True).add_parser("summary", help="按模型与任务类别汇总")
+    runs = groups.add_parser("run", help="运行有预算的条件流水线").add_subparsers(dest="action", required=True)
+    launch = runs.add_parser("create", help="创建并异步启动流水线")
+    launch.add_argument("--repo", default=".", help="目标仓库")
+    launch.add_argument("--target", action="append", required=True, help="切片目标，可重复")
+    launch.add_argument("--prompt", required=True, help="任务说明")
+    launch.add_argument("--test-cmd", required=True, help="验收命令")
+    launch.add_argument("--definition", type=Path, help="流水线 JSON，默认使用内置闭环")
+    for name, descr in (("status","查看执行记录"), ("resume","确认交接或恢复中断节点"),
+                        ("cancel","取消单条流水线"), ("cleanup","安全清理隔离工作区")):
+        sub = runs.add_parser(name, help=descr)
+        sub.add_argument("run_id", help="流水线标识")
+        if name == "status":
+            sub.add_argument("--step", type=int, help="同时读取指定序号的完整 Diff")
+        if name == "resume":
+            sub.add_argument("--step", type=int, help="校验交接序号，避免重复确认下一节点")
+            sub.add_argument("--review-result", help="人工只读审查的 JSON 结论")
     serve = groups.add_parser("serve", help="启动本地 127.0.0.1 HTTP API 与 Web 控制台")
     serve.add_argument("--host", default="127.0.0.1", help="监听回环地址（默认 127.0.0.1，禁止 0.0.0.0）")
     serve.add_argument("--port", type=int, default=8788, help="监听端口（默认 8788）")
@@ -90,6 +108,19 @@ def parse_slot(value):
 
 
 def dispatch(args, db):
+    if args.command == "run":
+        pipeline = Pipeline(db)
+        if args.action == "create":
+            spec = json.loads(args.definition.read_text(encoding="utf-8")) if args.definition else template()
+            return pipeline.create(args.repo, args.target, args.prompt, shlex.split(args.test_cmd), spec)
+        if args.action == "status":
+            return pipeline.status(args.run_id, step=args.step)
+        if args.action == "resume":
+            return pipeline.resume(args.run_id, json.loads(args.review_result) if args.review_result else None,
+                                   expected_step=args.step)
+        if args.action == "cancel":
+            return pipeline.cancel(args.run_id)
+        return pipeline.cleanup(args.run_id)
     if args.command == "slice":
         query = SliceRequest(str(Path(args.repo).resolve()), args.target, args.error_stack,
                              args.max_chars, args.token_budget)

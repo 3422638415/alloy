@@ -204,3 +204,68 @@ python3 alloy_cli.py arena status "$run_id"
 - `Arena.cancel(id)` 取消单轮自动任务并保留 Worktree。`Arena.cleanup(id)` 先发出停止请求，等待槽位释放后再删除受控 Worktree 和临时分支。取消会中断正在执行的子进程组或阻塞的本地 HTTP 读取。等待释放超时时可重复清理。
 - HTTP 服务优雅关闭时取消本服务创建且仍在执行的轮次。独立调度进程收到 SIGINT/SIGTERM 时停止领新任务并终止活动任务。如果调度进程异常中断，重新查询活跃轮次状态或提交新任务会唤醒执行器。遗留的 `executing` 槽位记为中断失败，避免重复执行可能已计费的调用；已入队且未领取的任务继续派发。
 - 打开已有数据库时在初始化锁内检查实际列名，用事务性 `ALTER TABLE ADD COLUMN` 补齐缺失字段。旧补丁、账本、主键和外键保留。
+
+## 6. v0.2 第一阶段流水线契约
+
+### 声明与执行
+
+`alloy.pipeline_models.template()` 返回可直接序列化、修改和再次校验的内置定义。下面的命令导出默认配置；省略 `--definition` 时使用同一模板。
+
+```sh
+python3 -c 'import json; from alloy.pipeline_models import template; print(json.dumps(template(), ensure_ascii=False, indent=2))' > /tmp/alloy-pipeline.json
+python3 alloy_cli.py run create --repo . --target alloy/models.py:SliceRequest \
+  --prompt '为切片请求补充参数校验' --test-cmd 'python3 -m unittest discover -s tests -v' \
+  --definition /tmp/alloy-pipeline.json
+python3 alloy_cli.py run status "$run_id"
+python3 alloy_cli.py run status "$run_id" --step 2
+python3 alloy_cli.py run resume "$run_id" --step 2
+python3 alloy_cli.py run cancel "$run_id"
+python3 alloy_cli.py run cleanup "$run_id"
+```
+
+定义顶层字段为 `entry, budget, nodes, edges`。节点 ID 唯一；每条边包含 `from, on, to`，`completed` 为保留的完成出口。引擎按实际结果选择一条边，每条流水线同时最多执行一个节点。不同流水线与竞技场共享每个数据目录的两个执行名额。
+
+| 节点 kind | 结果与行为 |
+| --- | --- |
+| `slice` | 在开赛提交创建的 Worktree 中切片，成功走 `success`。 |
+| `implement` / `fix` | 内置配置要求本机模型返回含 `patch` 的 JSON。先用 Git 检查补丁，再应用到本流水线工作区；修复提示包含原切片、当前 Diff 和最近失败摘要。 |
+| `test` | 直接执行用户提供的 argv。退出 0 走 `success`，验收失败走 `failure`。分别保留 stdout/stderr 尾部，优先保留诊断；回喂最多 2048 字符。超时直接熔断。 |
+| `review` | 本地模型只接收切片与 Diff，返回 `{"blocking":false,"comments":"审查意见"}`。阻断走 `blocked`，其他有效结论走 `success`。格式错误或截断均停止。 |
+
+所有节点支持独立 `timeout`（秒）。模型节点还支持 `runner_type, model_name, reasoning_effort, max_output_tokens, usd_per_million_tokens`。本地验收与切片节点拒绝模型参数。模型的推理强度取决于选定后端的支持情况。
+
+默认路径为 `slice → implement → test → review → completed`。测试失败可回到 `fix → test`，默认最多两次；审查阻断可回到同一修复路径，默认一次。自定义定义移除对应失败出口即可在该结果处直接失败。存在回路时，必须在从测试失败或审查阻断到修复节点的边上声明整数 `max_retries`；审查回退最多一次。移除这些边后的图须通过拓扑排序。解析器还检查可达性、成功出口、重复条件、回退目的地及参数白名单。
+
+### 预算与恢复
+
+| 配置项 | 内置值 | 执行语义 |
+| --- | ---: | --- |
+| `max_total_steps` | 16 | 领取时记账；失败、人工交接及中断尝试均占一个序号。 |
+| `max_retries_per_stage` | 3 | 按节点跨边累计，并同时检查当前回退边上限。手动重放中断节点也消耗其重试额度。 |
+| `max_wall_seconds` | 900 | 从创建计时，包含排队、执行和人工等待。执行中的节点还受单节点超时约束，先到期的限制生效。 |
+| `max_total_tokens` | 32000 | 每次生成前，在事务内预留本次完整上下文与最大生成量；完成后按输入和输出实测数结算。失败、计量缺失或中断时保守保留已预留额度。 |
+| `max_est_cost_usd` | 0 | 按节点配置的每百万 Token 估算单价计算，单次费用向上取整到微美元。零费用预算允许执行配置为零单价的本地节点。 |
+
+以上字段在 JSON 声明中全部必填。达到上限仍可记录刚完成节点的结果，后续节点会熔断。预算或重试用尽记作 `halted_budget`，超时记作 `halted_timeout`。执行器的取消信号作用于子进程组和阻塞中的本地 HTTP 读取。无活动调度器时，暂停节点的过期状态在下一次查询或恢复时落库。
+
+内置模型为本机 `qwen3.5:9b`。生成前检查本地权重信息并拒绝远程转发模型；请求设置 `num_ctx` 和 `num_predict`。上下文预留包含提示的 UTF-8 字节数、模板余量及生成空间，单次上下文最多 32768。费用为配置费率下的估算。v0.1 的 Codex CLI 适配器能限制进程时间和输出字节，但缺少可强制执行的调用级 Token 总量上限；在该流水线声明 `codex_cli` 会在启动进程前触发 `halted_budget`。[Ollama 官方 API 定义](https://github.com/ollama/ollama/blob/main/docs/openapi.yaml)
+
+`handoff_pack` 将上下文、任务、Worktree 路径和验收 argv 写入 `data/pipelines/<id>/<seq>.json`，进入 `awaiting_handoff`。引擎预算覆盖其自动发起的推理；桌面 Agent 自行发起的调用由桌面端计量。恢复人工审查时传入 `--review-result '{"blocking":false,"comments":"已检查"}'`；审查前后 Diff 必须一致。建议同时传 `--step` 校验待确认的节点序号。
+
+每一步的结果、路由、重试计数与下一游标在同一事务提交。已完成节点不会被自动重放。调度器重启时把遗留的运行中节点标为 `interrupted`，保留额度和工作区；用户检查现状后调用 `resume` 才重新领取该节点。外部进程或用户在强制中断前已经产生的文件改动会保留。清理先取消活动任务并等待执行租约，再核对 Git 归属后删除本轮 Worktree 和临时分支。清理保留审计记录及终态。
+
+### Carbon 服务与面板
+
+本阶段提供 Python 服务入口；HTTP 路由由后续 Carbon 分支映射。每次请求独立打开 `Storage`，通过 `Pipeline(db)` 调用下表方法。
+
+| Python 方法 | 面板用途 |
+| --- | --- |
+| `create(repo, targets, task, test_cmd, definition=None)` | 异步创建；返回记录 ID、固定基准提交和 `.alloy_worktrees/pipe_<id>` 路径。 |
+| `status(id)` | 获取一致读快照。用 `definition.nodes/edges` 画图，用 `current_node` 定位游标，用 `steps[].seq` 区分同一节点的不同尝试。 |
+| `status(id, step=seq)` | 额外返回该步的 `step_diff`。普通轮询只含 `diff_stat/diff_bytes`，二进制补丁按原始字节存库。 |
+| `resume(id, review=None, expected_step=None)` | 完成人工交接、重试中断节点，或恢复初始化中断。过期、已终止或序号过时的确认不能推进节点。 |
+| `cancel(id)` / `cleanup(id)` | 前者停止单条流水线并保留改动，后者移除其受控工作区并设置 `cleaned=true`。 |
+
+轮次字段包括 `id, status, reason, created_at, deadline, base_commit, worktree_path, current_node, step_count, total_tokens, cost_micros, est_cost_usd, retries, cleaned`。存储状态依次使用 `initializing, queued, running`，交接使用 `awaiting_handoff`，崩溃恢复使用 `interrupted`；终态为 `completed, failed, cancelled, halted_budget, halted_timeout`。
+
+`pipeline_steps` 的主键为 `(run_id, seq)`。步骤提供 `node_id, status, started_at, duration_ms, input_summary, exit_code, input_tokens, output_tokens, charged_tokens, cost_micros, outcome, output, review_comments, diff_stat, diff_bytes, artifact_path`。`input_summary` 为包含目标、任务摘要、切片长度和反馈摘录的 JSON 文本。`charged_tokens` 是预算占用，可能包含中断调用的预留；实测用量缺失时返回 `null`。

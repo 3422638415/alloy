@@ -26,8 +26,14 @@
 - [x] 本地 HTTP API 与高质感 Web 控制台（`alloy/server.py`、`web/`）多 Runner 异步升级与安全终审
 - [x] `README.md` 快速开始完善、`main` 合龙与 `v0.1.0` 封版验证
 
-## 4. 下一阶段（v0.2）启动准备状态
-- 存储层（WAL 四表 + 在线列迁移）、子进程管道（进程组超时 + ContextVar 取消信号）与 Runner 注册表边界清晰稳定，可直接在其上扩展：
+## 4. v0.2 开发进度
+- v0.1 基线存储层（WAL 四表 + 在线列迁移）、子进程管道（进程组超时 + ContextVar 取消信号）与 Runner 注册表边界清晰稳定，可直接在其上扩展：
   1. **DAG 流水线引擎（`alloy run`）**：串联 `CodexCliRunner.exec`（写）→ `CodexCliRunner.review` / `OllamaHttpRunner`（审）→ `Worktrees.collect`（测）→ 失败回退重试与预算熔断；
   2. **跨会话项目记忆压缩器（`alloy memory`）**：从胜者补丁与验收摘要增量提炼结构化项目事实；
   3. **多语言静态切片扩展**与胜者补丁一键安全三方合并（`git apply --3way`）。
+
+### 第一阶段交付（feat/v0.2-dag-engine）
+
+基于 `v0.1.0` / `3f5879e`。流水线已支持声明式条件 DAG、五个预算字段、逐步持久化、受控回退、人工交接恢复和 CLI 生命周期。内置本地 Ollama 生成与只读审查共用 v0.1 的两线程调度器。严格预算下，当前 Codex CLI 节点在外部调用前熔断。既有竞技场的 Codex 行为沿用 v0.1 契约。
+
+Carbon 可直接对接 `Pipeline(db)`。字段、状态与费率口径见[架构契约第 6 节](ARCHITECTURE.md#6-v02-第一阶段流水线契约)，78 项回归测试的完整输出见[会话日志](SESSION_LOG.md)。HTTP 路由与可视化 DAG 面板属于后续阶段。

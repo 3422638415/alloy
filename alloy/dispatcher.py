@@ -160,13 +160,21 @@ class Dispatcher:
                 self._drain_owned()
 
     def _drain_owned(self):
+        from .pipeline import Pipeline, execute_step
         active = {}
         with Storage(self.path) as db, ThreadPoolExecutor(max_workers=2, thread_name_prefix="alloy") as pool:
             # 持有唯一执行器租约；异常中断的任务不能再次自动执行或重复计费。
             stale = db.conn.execute("SELECT run_id,slot_label FROM arena_candidates WHERE status='executing'").fetchall()
             for rid, slot in stale:
                 _fail(db, rid, slot, "上次执行已中断")
+            pipelines = Pipeline(db)
+            for row in db.conn.execute("SELECT id FROM pipeline_runs WHERE status='running'").fetchall():
+                pipelines._stop(row["id"], "interrupted", "上次执行中断，检查工作区后手动恢复")
             while True:
+                for overdue in db.conn.execute(
+                    "SELECT id FROM pipeline_runs WHERE status IN ('queued','running') AND deadline<=?", (time.time(),)
+                ).fetchall():
+                    pipelines._stop(overdue["id"], "halted_timeout", "超过全局墙钟上限")
                 for job, (future, event) in list(active.items()):
                     if future.done():
                         try:
@@ -174,6 +182,11 @@ class Dispatcher:
                         except Exception:
                             pass
                         del active[job]
+                    elif job[1] is None:
+                        if self.stopping.is_set() or not db.conn.execute(
+                                "SELECT 1 FROM pipeline_runs WHERE id=? AND status IN ('running','queued')",
+                                (job[0],)).fetchone():
+                            event.set()
                     elif self.stopping.is_set() or not db.conn.execute("""
                         SELECT 1 FROM arena_candidates c JOIN arena_runs r ON r.id=c.run_id
                         WHERE c.run_id=? AND c.slot_label=? AND c.status IN ('queued','executing')
@@ -181,18 +194,26 @@ class Dispatcher:
                     """, job).fetchone():
                         event.set()
                 if self.stopping.is_set():
+                    for row in db.conn.execute("SELECT id FROM pipeline_runs WHERE status IN ('queued','running')").fetchall():
+                        pipelines._stop(row["id"], "cancelled", "调度器停止")
                     for rid, slot in db.conn.execute("SELECT run_id,slot_label FROM arena_candidates WHERE status='queued'").fetchall():
                         _fail(db, rid, slot, "派发已停止")
                 elif len(active) < 2:
                     rows = db.conn.execute("""
-                      SELECT c.run_id,c.slot_label FROM arena_candidates c JOIN arena_runs r ON r.id=c.run_id
-                      WHERE c.status='queued' AND r.status='running' ORDER BY r.created_at,c.slot_label LIMIT 4
+                      SELECT c.run_id,c.slot_label,r.created_at FROM arena_candidates c JOIN arena_runs r ON r.id=c.run_id
+                      WHERE c.status='queued' AND r.status='running'
+                      UNION ALL SELECT id,NULL,created_at FROM pipeline_runs WHERE status='queued'
+                      ORDER BY 3,2 LIMIT 4
                     """).fetchall()
                     for row in rows:
-                        key = tuple(row)
+                        key = tuple(row[:2])
                         if key not in active and len(active) < 2:
                             event = Cancellation()
-                            active[key] = pool.submit(_execute, self.path, *key, event), event
+                            if key[1] is None:
+                                future = pool.submit(execute_step, self.path, key[0], event)
+                            else:
+                                future = pool.submit(_execute, self.path, *key, event)
+                            active[key] = future, event
                 if not active:
                     return
                 wait([f for f, _ in active.values()], timeout=0.1, return_when=FIRST_COMPLETED)
@@ -280,7 +301,8 @@ def main():
     # 释放租约后复查，覆盖生产者在最后一次空队列查询之后入队的窗口。
     with Storage(path) as db:
         if db.conn.execute("SELECT 1 FROM arena_candidates c JOIN arena_runs r ON r.id=c.run_id "
-                           "WHERE c.status='queued' AND r.status='running' LIMIT 1").fetchone():
+                           "WHERE c.status='queued' AND r.status='running' UNION ALL "
+                           "SELECT 1 FROM pipeline_runs WHERE status='queued' LIMIT 1").fetchone():
             start_worker(path)
 
 

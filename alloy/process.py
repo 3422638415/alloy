@@ -61,7 +61,7 @@ class Output:
 
 def run(argv: list[str], cwd: Path, *, timeout: float, limit: int,
         git_env: dict[str, str] | None = None, separate_stderr: bool = False,
-        input_data: bytes | None = None) -> Output:
+        input_data: bytes | None = None, keep_tail: bool = False) -> Output:
     if not math.isfinite(timeout) or timeout <= 0 or limit < 1 or not argv:
         raise ValueError("命令、超时或输出上限无效")
     # 仅传递定位工具链和区域设置需要的变量，避免继承凭证或 Git 重定向。
@@ -106,7 +106,11 @@ def run(argv: list[str], cwd: Path, *, timeout: float, limit: int,
                             selector.unregister(key.fileobj)
                             continue
                         room = limit - len(key.data)
-                        key.data.extend(chunk[:room])
+                        if keep_tail:
+                            key.data.extend(chunk)
+                            del key.data[:max(0, len(key.data) - limit)]
+                        else:
+                            key.data.extend(chunk[:room])
                         truncated |= len(chunk) > room
             while proc.poll() is None:
                 remaining = start + timeout - time.monotonic()
@@ -132,10 +136,10 @@ def run(argv: list[str], cwd: Path, *, timeout: float, limit: int,
 
 
 def git(cwd: Path, *args: str, limit: int = 1024 * 1024,
-        git_env: dict[str, str] | None = None) -> bytes:
+        git_env: dict[str, str] | None = None, input_data: bytes | None = None) -> bytes:
     output = run(["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
                   "-c", "color.ui=false", *args], cwd, timeout=30, limit=limit, git_env=git_env,
-                 separate_stderr=True)
+                 separate_stderr=True, input_data=input_data)
     if output.timed_out:
         raise ValueError("Git 命令超时")
     if output.truncated:

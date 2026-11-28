@@ -30,16 +30,19 @@ class Worktrees:
         return git(self.root, "rev-parse", "--verify", "HEAD^{commit}").decode().strip()
 
     def path(self, run_id, slot):
-        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}", run_id) or slot not in ("slot_a", "slot_b"):
-            raise ValueError("轮次或槽位标识无效")
-        path = self.root / ".alloy_worktrees" / run_id / slot
+        if slot is None and re.fullmatch(r"pipe_[a-f0-9]{32}", run_id):
+            path = self.root / ".alloy_worktrees" / run_id
+        elif re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}", run_id) and slot in ("slot_a", "slot_b"):
+            path = self.root / ".alloy_worktrees" / run_id / slot
+        else:
+            raise ValueError("工作区标识无效")
         if path.resolve() != path:
             raise ValueError("受控工作区路径包含符号链接")
         return path
 
     @staticmethod
     def branch(run_id, slot):
-        return f"alloy/{run_id}/{slot}"
+        return f"alloy/{run_id}" if slot is None else f"alloy/{run_id}/{slot}"
 
     def _registered(self):
         records = git(self.root, "worktree", "list", "--porcelain", "-z")
@@ -110,7 +113,7 @@ class Worktrees:
                 raise ValueError("候选工作区的 Git 双向指针无效")
         return path
 
-    def collect(self, run_id, slot, base, argv, *, timeout=60, output_limit=65536):
+    def collect(self, run_id, slot, base, argv, *, timeout=60, output_limit=65536, keep_tail=False):
         path = self._owned(run_id, slot, base)
         if path is None or not path.is_dir():
             raise ValueError("候选工作区不存在")
@@ -118,10 +121,13 @@ class Worktrees:
             raise ValueError("验收命令必须是非空 argv 数组")
         stat, patch = self._snapshot(path, base)
         try:
-            output = run(argv, path, timeout=timeout, limit=output_limit)
-            suffix = ("\n[输出已截断]" if output.truncated else "") + ("\n[验收超时]" if output.timed_out else "")
+            output = run(argv, path, timeout=timeout, limit=output_limit, keep_tail=keep_tail, separate_stderr=keep_tail)
+            raw = output.data + (b"\n" + output.stderr if output.stderr else b"")
+            suffix = ("\n[输出已截断]" if output.truncated or len(raw) > output_limit else "") + ("\n[验收超时]" if output.timed_out else "")
             tail = suffix.encode()[:output_limit]
-            prefix = output.data.decode(errors="replace").encode()[:output_limit-len(tail)]
+            size = output_limit - len(tail)
+            raw = raw.decode(errors="replace").encode()
+            prefix = raw[-size:] if keep_tail and size else raw[:size]
             message = prefix.decode(errors="ignore") + tail.decode(errors="ignore")
             code, duration = output.code, output.duration_ms
         except (FileNotFoundError, PermissionError) as exc:
@@ -156,7 +162,8 @@ class Worktrees:
         if self._branch_exists(branch):
             git(self.root, "branch", "-D", "--", branch)
         self._marker(path).unlink()
-        for folder in (path.parent, path.parent.parent):
+        folders = (path.parent,) if slot is None else (path.parent, path.parent.parent)
+        for folder in folders:
             try:
                 folder.rmdir()
             except OSError:

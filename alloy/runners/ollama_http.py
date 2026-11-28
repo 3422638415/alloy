@@ -117,13 +117,31 @@ class OllamaHttpRunner(Runner):
     def dispatch(self, task: RunnerTask) -> RunnerResult:
         return self.generate(task.model_prompt(), task.candidate.model_name)
 
+    def generate_bounded(self, prompt, model, *, context_limit, output_limit, reasoning_effort=None):
+        """流水线只向具有本地权重的模型发送一次有界 JSON 生成请求。"""
+        if not (1 <= output_limit <= 8192 and output_limit < context_limit <= 32768):
+            raise ValueError("模型上下文或生成上限无效")
+        req = urllib.request.Request(f"{BASE_URL}/api/show", json.dumps({"model": model}).encode(),
+                                     headers={"Content-Type": "application/json"})
+        with self.opener.open(req, timeout=self.timeout) as response:
+            info = _decode(response.read(MAX_RESPONSE_BYTES + 1))
+        if info.get("remote_host") or info.get("remote_model") or not info.get("model_info"):
+            raise ValueError("无法确认模型使用本机权重")
+        options = {"options": {"num_ctx": context_limit, "num_predict": output_limit}, "format": "json"}
+        if reasoning_effort:
+            options["think"] = reasoning_effort
+        return self._generate(prompt, model, False, None, options)
+
     def generate(self, prompt: str, model: str, *, stream: bool = False,
                  on_chunk: Callable[[str], None] | None = None) -> RunnerResult:
         """返回建议文本。流式回调接收实际保留的每段文本。"""
         if on_chunk is not None and not stream:
             raise ValueError("on_chunk 仅适用于流式生成")
 
-        body = json.dumps({"prompt": prompt, "model": model, "stream": stream}).encode("utf-8")
+        return self._generate(prompt, model, stream, on_chunk, {})
+
+    def _generate(self, prompt, model, stream, on_chunk, options):
+        body = json.dumps({"prompt": prompt, "model": model, "stream": stream, **options}).encode("utf-8")
         req = urllib.request.Request(f"{BASE_URL}/api/generate", data=body, method="POST",
                                      headers={"Content-Type": "application/json"})
         started = time.monotonic()
@@ -158,6 +176,8 @@ class OllamaHttpRunner(Runner):
                         if on_chunk is not None and kept:
                             on_chunk(kept)
                     if payload["done"]:
+                        if options and payload.get("done_reason") == "length":
+                            truncated = True
                         break
                     if not stream:
                         raise _ProtocolError("Ollama 响应在生成完成前中断")

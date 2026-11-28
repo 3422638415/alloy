@@ -39,6 +39,23 @@ CREATE TABLE IF NOT EXISTS ledger_entries (
  total_tokens INTEGER, est_cost_usd REAL, saved_tokens INTEGER NOT NULL, verdict TEXT NOT NULL,
  FOREIGN KEY(run_id, candidate_id) REFERENCES arena_candidates(run_id,id) ON DELETE CASCADE
 );
+CREATE TABLE IF NOT EXISTS pipeline_runs (
+ id TEXT PRIMARY KEY, created_at TEXT NOT NULL, deadline REAL NOT NULL, repo_path TEXT NOT NULL,
+ base_commit TEXT NOT NULL, worktree_path TEXT NOT NULL, task TEXT NOT NULL, targets TEXT NOT NULL,
+ test_cmd TEXT NOT NULL, definition TEXT NOT NULL, current_node TEXT NOT NULL, status TEXT NOT NULL,
+ reason TEXT NOT NULL DEFAULT '', step_count INTEGER NOT NULL DEFAULT 0,
+ total_tokens INTEGER NOT NULL DEFAULT 0, cost_micros INTEGER NOT NULL DEFAULT 0,
+ retries TEXT NOT NULL DEFAULT '{}', context TEXT NOT NULL DEFAULT '', feedback TEXT NOT NULL DEFAULT '',
+ cleaned INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS pipeline_steps (
+ run_id TEXT NOT NULL REFERENCES pipeline_runs(id) ON DELETE CASCADE, seq INTEGER NOT NULL,
+ node_id TEXT NOT NULL, status TEXT NOT NULL, started_at REAL NOT NULL, duration_ms INTEGER,
+ input_summary TEXT NOT NULL, exit_code INTEGER, input_tokens INTEGER, output_tokens INTEGER,
+ charged_tokens INTEGER NOT NULL DEFAULT 0, cost_micros INTEGER NOT NULL DEFAULT 0,
+ diff_stat TEXT, diff_patch BLOB, review_comments TEXT, output TEXT, outcome TEXT, artifact_path TEXT,
+ PRIMARY KEY(run_id,seq)
+);
 """
 
 
