@@ -1,4 +1,4 @@
-// 原生 SVG 矢量效能图表（零外部依赖，高分屏自适应）
+// 原生 SVG 矢量效能图表（零外部依赖，通过 CSS 变量自适应 Apple iOS 浅色 / 深色双主题）
 
 import { escapeHtml } from "./highlight.js";
 
@@ -25,8 +25,8 @@ export function renderRateComparisonSvg(models) {
   const gridLines = ticks.map((t) => {
     const y = topPad + plotH * (1 - t);
     return `
-      <line x1="${leftPad}" y1="${y}" x2="${width - rightPad}" y2="${y}" stroke="rgba(255,255,255,0.07)" stroke-dasharray="3 3" />
-      <text x="${leftPad - 8}" y="${y + 4}" text-anchor="end" fill="#64748b" font-size="10.5" font-family="SF Mono, monospace">${Math.round(t * 100)}%</text>
+      <line x1="${leftPad}" y1="${y}" x2="${width - rightPad}" y2="${y}" stroke="var(--chart-grid)" stroke-dasharray="3 3" />
+      <text x="${leftPad - 8}" y="${y + 4}" text-anchor="end" fill="var(--text-muted)" font-size="10.5" font-family="SF Mono, ui-monospace, monospace">${Math.round(t * 100)}%</text>
     `;
   }).join("");
 
@@ -39,8 +39,8 @@ export function renderRateComparisonSvg(models) {
     const passRate = Math.max(0, Math.min(1, Number(m.first_pass_rate) || 0));
     const winRate = Math.max(0, Math.min(1, Number(m.win_rate) || 0));
 
-    const passH = Math.max(2, passRate * plotH);
-    const winH = Math.max(2, winRate * plotH);
+    const passH = Math.max(3, passRate * plotH);
+    const winH = Math.max(3, winRate * plotH);
     const passX = cx - barW - gap / 2;
     const winX = cx + gap / 2;
     const passY = topPad + plotH - passH;
@@ -48,14 +48,14 @@ export function renderRateComparisonSvg(models) {
 
     return `
       <g>
-        <rect x="${passX}" y="${passY}" width="${barW}" height="${passH}" rx="4" fill="url(#gradPass)" />
-        <text x="${passX + barW / 2}" y="${passY - 6}" text-anchor="middle" fill="#a5b4fc" font-size="10" font-family="SF Mono, monospace">${(passRate * 100).toFixed(0)}%</text>
+        <rect x="${passX}" y="${passY}" width="${barW}" height="${passH}" rx="5" fill="url(#gradPass)" />
+        <text x="${passX + barW / 2}" y="${passY - 6}" text-anchor="middle" fill="var(--ios-blue)" font-size="10" font-weight="600" font-family="SF Mono, ui-monospace, monospace">${(passRate * 100).toFixed(0)}%</text>
 
-        <rect x="${winX}" y="${winY}" width="${barW}" height="${winH}" rx="4" fill="url(#gradWin)" />
-        <text x="${winX + barW / 2}" y="${winY - 6}" text-anchor="middle" fill="#6ee7b7" font-size="10" font-family="SF Mono, monospace">${(winRate * 100).toFixed(0)}%</text>
+        <rect x="${winX}" y="${winY}" width="${barW}" height="${winH}" rx="5" fill="url(#gradWin)" />
+        <text x="${winX + barW / 2}" y="${winY - 6}" text-anchor="middle" fill="var(--ios-green-strong)" font-size="10" font-weight="600" font-family="SF Mono, ui-monospace, monospace">${(winRate * 100).toFixed(0)}%</text>
 
-        <text x="${cx}" y="${topPad + plotH + 19}" text-anchor="middle" fill="#e2e8f0" font-size="11.5" font-weight="600">${escapeHtml(truncateLabel(m.model_name, 16))}</text>
-        <text x="${cx}" y="${topPad + plotH + 34}" text-anchor="middle" fill="#64748b" font-size="10" font-family="SF Mono, monospace">n=${m.entries}</text>
+        <text x="${cx}" y="${topPad + plotH + 19}" text-anchor="middle" fill="var(--text-primary)" font-size="11.5" font-weight="600">${escapeHtml(truncateLabel(m.model_name, 16))}</text>
+        <text x="${cx}" y="${topPad + plotH + 34}" text-anchor="middle" fill="var(--text-muted)" font-size="10" font-family="SF Mono, ui-monospace, monospace">n=${m.entries}</text>
       </g>
     `;
   }).join("");
@@ -64,16 +64,16 @@ export function renderRateComparisonSvg(models) {
     <svg viewBox="0 0 ${width} ${height}" role="img" aria-label="模型一次通过率与盲评胜率对比图">
       <defs>
         <linearGradient id="gradPass" x1="0" y1="0" x2="0" y2="1">
-          <stop offset="0%" stop-color="#818cf8" />
-          <stop offset="100%" stop-color="#4f46e5" />
+          <stop offset="0%" stop-color="var(--ios-blue)" />
+          <stop offset="100%" stop-color="var(--ios-indigo)" />
         </linearGradient>
         <linearGradient id="gradWin" x1="0" y1="0" x2="0" y2="1">
-          <stop offset="0%" stop-color="#34d399" />
-          <stop offset="100%" stop-color="#059669" />
+          <stop offset="0%" stop-color="var(--ios-green)" />
+          <stop offset="100%" stop-color="var(--ios-green-strong)" />
         </linearGradient>
       </defs>
       ${gridLines}
-      <line x1="${leftPad}" y1="${topPad + plotH}" x2="${width - rightPad}" y2="${topPad + plotH}" stroke="rgba(255,255,255,0.16)" />
+      <line x1="${leftPad}" y1="${topPad + plotH}" x2="${width - rightPad}" y2="${topPad + plotH}" stroke="var(--chart-axis)" />
       ${bars}
     </svg>
   `;
@@ -85,11 +85,11 @@ export function renderEfficiencySvg(models) {
   }
 
   const width = 560;
-  const rowH = 54;
+  const rowH = 56;
   const topPad = 14;
   const bottomPad = 14;
   const labelW = 138;
-  const barAreaW = width - labelW - 110;
+  const barAreaW = width - labelW - 114;
   const height = Math.max(210, topPad + bottomPad + models.length * rowH);
 
   const maxSaved = Math.max(1, ...models.map((m) => Number(m.saved_tokens) || 0));
@@ -99,21 +99,21 @@ export function renderEfficiencySvg(models) {
     const y = topPad + idx * rowH;
     const saved = Number(m.saved_tokens) || 0;
     const dur = Number(m.avg_duration_ms) || 0;
-    const savedW = Math.max(4, (saved / maxSaved) * barAreaW);
-    const durW = Math.max(4, (dur / maxDur) * barAreaW);
+    const savedW = Math.max(5, (saved / maxSaved) * barAreaW);
+    const durW = Math.max(5, (dur / maxDur) * barAreaW);
 
     return `
       <g transform="translate(0, ${y})">
-        <text x="${labelW - 12}" y="19" text-anchor="end" fill="#e2e8f0" font-size="11.5" font-weight="600">${escapeHtml(truncateLabel(m.model_name, 17))}</text>
-        <text x="${labelW - 12}" y="35" text-anchor="end" fill="#64748b" font-size="10">${escapeHtml((m.categories || []).join(" / "))}</text>
+        <text x="${labelW - 12}" y="19" text-anchor="end" fill="var(--text-primary)" font-size="11.5" font-weight="600">${escapeHtml(truncateLabel(m.model_name, 17))}</text>
+        <text x="${labelW - 12}" y="35" text-anchor="end" fill="var(--text-muted)" font-size="10">${escapeHtml((m.categories || []).join(" / "))}</text>
 
-        <rect x="${labelW}" y="8" width="${barAreaW}" height="11" rx="5.5" fill="rgba(255,255,255,0.045)" />
+        <rect x="${labelW}" y="8" width="${barAreaW}" height="11" rx="5.5" fill="var(--chart-track)" />
         <rect x="${labelW}" y="8" width="${savedW}" height="11" rx="5.5" fill="url(#gradSaved)" />
-        <text x="${labelW + barAreaW + 8}" y="17.5" fill="#67e8f9" font-size="10.5" font-family="SF Mono, monospace">-${saved.toLocaleString()} tok</text>
+        <text x="${labelW + barAreaW + 8}" y="17.5" fill="var(--ios-teal)" font-size="10.5" font-weight="600" font-family="SF Mono, ui-monospace, monospace">-${saved.toLocaleString()} tok</text>
 
-        <rect x="${labelW}" y="25" width="${barAreaW}" height="11" rx="5.5" fill="rgba(255,255,255,0.045)" />
-        <rect x="${labelW}" y="25" width="${durW}" height="11" rx="5.5" fill="url(#gradDur)" />
-        <text x="${labelW + barAreaW + 8}" y="34.5" fill="#fcd34d" font-size="10.5" font-family="SF Mono, monospace">${Math.round(dur).toLocaleString()} ms</text>
+        <rect x="${labelW}" y="26" width="${barAreaW}" height="11" rx="5.5" fill="var(--chart-track)" />
+        <rect x="${labelW}" y="26" width="${durW}" height="11" rx="5.5" fill="url(#gradDur)" />
+        <text x="${labelW + barAreaW + 8}" y="35.5" fill="var(--ios-orange-strong)" font-size="10.5" font-weight="600" font-family="SF Mono, ui-monospace, monospace">${Math.round(dur).toLocaleString()} ms</text>
       </g>
     `;
   }).join("");
@@ -122,12 +122,12 @@ export function renderEfficiencySvg(models) {
     <svg viewBox="0 0 ${width} ${height}" role="img" aria-label="模型累计节省 Token 与平均耗时对比图">
       <defs>
         <linearGradient id="gradSaved" x1="0" y1="0" x2="1" y2="0">
-          <stop offset="0%" stop-color="#6366f1" />
-          <stop offset="100%" stop-color="#22d3ee" />
+          <stop offset="0%" stop-color="var(--ios-blue)" />
+          <stop offset="100%" stop-color="var(--ios-teal)" />
         </linearGradient>
         <linearGradient id="gradDur" x1="0" y1="0" x2="1" y2="0">
-          <stop offset="0%" stop-color="#f59e0b" />
-          <stop offset="100%" stop-color="#fbbf24" />
+          <stop offset="0%" stop-color="var(--ios-orange)" />
+          <stop offset="100%" stop-color="#FFB340" />
         </linearGradient>
       </defs>
       ${rows}

@@ -907,4 +907,172 @@ class ServerIntegrationTests(RepositoryTest):
             from alloy.pipeline import Pipeline
             Pipeline(sub_db).cleanup(queued_pipe["id"])
 
+    def test_v03_semantic_slice_memory_search_route_stats_and_guards(self):
+        # 1) /api/health 返回 v0.3.0 与 bge-m3 就绪诊断
+        with patch("alloy.runners.probe_local_runners", return_value={
+            "codex_cli": {"available": True, "executable": "/mock/codex", "version": "0.171", "models": ["gpt-6.2-sol"], "detail": "ok"},
+            "ollama_http": {"available": True, "endpoint": "http://127.0.0.1:11434", "models": ["qwen3.5:9b", "bge-m3:latest"], "model_details": [], "has_qwen": True, "has_bge": True, "detail": "ok"},
+        }):
+            code, health, _ = self.request("GET", "/api/health?refresh=1")
+            self.assertEqual(code, 200)
+            self.assertEqual(health["version"], "0.3.0")
+            self.assertTrue(health["semantic_search"]["ready"])
+            self.assertEqual(health["semantic_search"]["model"], "bge-m3:latest")
+
+        # 2) 准备跨文件非直接依赖模块与项目记忆
+        self.write(
+            "security_guard.py",
+            'def verify_token_quota(tokens: int) -> bool:\n    """校验语义向量缓存与配额边界"""\n    return tokens <= 8000\n',
+        )
+        self.commit("新增跨文件安全配额校验函数")
+
+        code, saved_fact, _ = self.request(
+            "POST",
+            "/api/memory",
+            {
+                "repo_path": str(self.repo),
+                "category": "architecture",
+                "key": "security:quota_guard",
+                "summary": "向量缓存与配额边界统一由 verify_token_quota 守卫，离线时自动降级词法检索",
+            },
+        )
+        self.assertEqual(code, 201)
+
+        # 超长 query_hint 与超长 memory query 参数拦截
+        code, bad_hint, _ = self.request(
+            "POST",
+            "/api/slice",
+            {
+                "repo_path": str(self.repo),
+                "targets": ["calc.py:add"],
+                "semantic_assist": True,
+                "query_hint": "x" * 1005,
+            },
+        )
+        self.assertEqual(code, 400)
+        self.assertIn("1000", bad_hint["error"]["message"])
+
+        code, bad_mem_q, _ = self.request("GET", f"/api/memory?repo={quote(str(self.repo))}&query={'q' * 1005}")
+        self.assertEqual(code, 400)
+
+        # 3) Mock 本地 bge-m3 嵌入接口：验证混合召回 + 第二次全命中 SQLite 向量缓存（零重复 HTTP 调用）
+        embed_calls: list[list[str]] = []
+
+        def fake_embed(_, texts, model="bge-m3:latest", *, timeout=15.0):
+            embed_calls.append(list(texts))
+            vecs = []
+            for t in texts:
+                if any(k in t for k in ("配额", "向量缓存", "verify_token_quota", "quota")):
+                    vecs.append([0.92, 0.38, 0.05, 0.02])
+                else:
+                    vecs.append([0.10, 0.20, 0.95, 0.12])
+            return vecs
+
+        with patch("alloy.runners.ollama_http.OllamaHttpRunner.embed", fake_embed):
+            code, slice1, _ = self.request(
+                "POST",
+                "/api/slice",
+                {
+                    "repo_path": str(self.repo),
+                    "targets": ["calc.py:add"],
+                    "include_memory": True,
+                    "semantic_assist": True,
+                    "query_hint": "校验向量缓存与配额边界",
+                },
+            )
+            self.assertEqual(code, 201)
+            self.assertEqual(slice1["retrieval_meta"]["mode"], "hybrid")
+            self.assertGreaterEqual(slice1["retrieval_meta"]["semantic_added"], 1)
+            self.assertGreater(slice1["retrieval_meta"]["cache_misses"], 0)
+            first_call_count = len(embed_calls)
+            self.assertGreater(first_call_count, 0)
+
+            # 第二次相同输入请求：100% 命中 SQLite embedding_cache，不触发新的 embed 请求
+            code, slice2, _ = self.request(
+                "POST",
+                "/api/slice",
+                {
+                    "repo_path": str(self.repo),
+                    "targets": ["calc.py:add"],
+                    "include_memory": True,
+                    "semantic_assist": True,
+                    "query_hint": "校验向量缓存与配额边界",
+                },
+            )
+            self.assertEqual(code, 201)
+            self.assertEqual(slice2["retrieval_meta"]["mode"], "hybrid")
+            self.assertEqual(slice2["retrieval_meta"]["cache_misses"], 0)
+            self.assertGreater(slice2["retrieval_meta"]["cache_hits"], 0)
+            self.assertEqual(len(embed_calls), first_call_count)
+
+            # /api/memory?query=...&semantic=1 混合语义检索验证
+            code, mem_sem, _ = self.request(
+                "GET",
+                f"/api/memory?repo={quote(str(self.repo))}&query={quote('向量缓存配额守卫')}&semantic=1",
+            )
+            self.assertEqual(code, 200)
+            self.assertGreaterEqual(mem_sem["count"], 1)
+            self.assertEqual(mem_sem["retrieval_meta"]["match_mode"], "hybrid")
+            self.assertEqual(mem_sem["facts"][0]["match_mode"], "hybrid")
+
+        # 4) 模拟 Ollama bge-m3 离线不可用：无损降级为 lexical_fallback
+        def offline_embed(runner_self, texts, model="bge-m3:latest", *, timeout=15.0):
+            runner_self.last_embed_error = "未连接到本机 Ollama，请确认服务已启动"
+            return None
+
+        with patch("alloy.runners.ollama_http.OllamaHttpRunner.embed", offline_embed):
+            code, fallback_slice, _ = self.request(
+                "POST",
+                "/api/slice",
+                {
+                    "repo_path": str(self.repo),
+                    "targets": ["calc.py:add"],
+                    "semantic_assist": True,
+                    "query_hint": "全新未缓存的自然语言意图测试离线降级",
+                },
+            )
+            self.assertEqual(code, 201)
+            self.assertEqual(fallback_slice["retrieval_meta"]["mode"], "lexical_fallback")
+            self.assertIn("Ollama", fallback_slice["retrieval_meta"]["fallback_reason"])
+
+        # 5) /api/ledger/stats 路由准备度统计与样本不足（<3）分层校验
+        code, run_created, _ = self.request(
+            "POST",
+            "/api/arena/runs",
+            {
+                "repo_path": str(self.repo),
+                "targets": ["calc.py:add"],
+                "title": "路由统计样本测试",
+                "prompt": "验证账本路由置信度分层",
+                "category": "修复",
+                "test_cmd": ["true"],
+                "models": ["Gemini-4-Carbon", "gpt-6.2-sol"],
+            },
+        )
+        self.assertEqual(code, 201)
+        rid = run_created["id"]
+        self.request("POST", f"/api/arena/runs/{rid}/candidates/slot_a/collect")
+        self.request("POST", f"/api/arena/runs/{rid}/candidates/slot_b/collect")
+        self.request("POST", f"/api/arena/runs/{rid}/decide", {"winner": "slot_a"})
+
+        code, stats_resp, _ = self.request("GET", f"/api/ledger/stats?category={quote('修复')}")
+        self.assertEqual(code, 200)
+        self.assertEqual(stats_resp["selected_category"], "修复")
+        self.assertEqual(len(stats_resp["routes"]), 2)
+        self.assertTrue(all(r["confidence_tier"] == "insufficient" for r in stats_resp["routes"]))
+        self.assertEqual(stats_resp["summary"]["insufficient_count"], 2)
+        self.request("POST", f"/api/arena/runs/{rid}/cleanup")
+
+        # 6) start.command 环境变量端口注入拦截校验
+        start_script = CLI.parent / "start.command"
+        bad_port_proc = subprocess.run(
+            ["/bin/zsh", str(start_script)],
+            env={"PATH": "/opt/homebrew/bin:/usr/bin:/bin", "ALLOY_PORT": "8788/../../evil"},
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        self.assertNotEqual(bad_port_proc.returncode, 0)
+        self.assertIn("ALLOY_PORT", bad_port_proc.stderr)
+
 

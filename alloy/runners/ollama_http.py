@@ -57,8 +57,8 @@ def _decode(raw: bytes, *, max_bytes: int = MAX_RESPONSE_BYTES) -> dict:
 
 
 def _validate_vector(vec) -> list[float] | None:
-    """校验单条嵌入向量为非空有限数值列表。"""
-    if not isinstance(vec, list) or not vec:
+    """校验单条嵌入向量为非空、维度有界的有限数值列表。"""
+    if not isinstance(vec, list) or not vec or len(vec) > 8192:
         return None
     cleaned: list[float] = []
     for item in vec:

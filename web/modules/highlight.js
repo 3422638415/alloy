@@ -117,6 +117,7 @@ export const KIND_META = {
   stack: { label: "报错堆栈", cls: "kind-stack" },
   dependency: { label: "下游依赖签名", cls: "kind-dependency" },
   caller: { label: "上游调用点", cls: "kind-caller" },
+  semantic: { label: "语义关联签名", cls: "kind-semantic" },
   test: { label: "关联单测", cls: "kind-test" },
   history: { label: "近期提交", cls: "kind-history" },
 };
@@ -125,12 +126,17 @@ export function buildHandoffPrompt(sliceData) {
   const pct = ((sliceData.saving_ratio || 0) * 100).toFixed(1);
   const targets = (sliceData.query?.targets || []).join(", ");
   const memCount = (sliceData.memory_hits || []).length;
+  const semAdded = Number(sliceData.retrieval_meta?.semantic_added || 0);
+  const extras = [
+    memCount ? `已挂载 ${memCount} 条跨会话项目记忆` : "",
+    semAdded ? `语义混合补充 ${semAdded} 个跨文件签名` : "",
+  ].filter(Boolean).join("，");
   return [
     "# Alloy 最小上下文交接任务包",
     "",
     `- **目标仓库**：\`${sliceData.query?.repo_path || ""}\``,
     `- **切片目标**：\`${targets}\``,
-    `- **上下文预算**：${sliceData.sliced_tokens} Tokens（相对全仓 ${sliceData.full_repo_tokens} Tokens 已压缩 ${pct}%${memCount ? `，已挂载 ${memCount} 条跨会话项目记忆` : ""}）`,
+    `- **上下文预算**：${sliceData.sliced_tokens} Tokens（相对全仓 ${sliceData.full_repo_tokens} Tokens 已压缩 ${pct}%${extras ? `，${extras}` : ""}）`,
     "",
     "## 待执行任务说明",
     "请仅基于下方最小上下文与项目记忆约束完成修改，保持最小可行变更并通过相关测试：",

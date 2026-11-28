@@ -387,3 +387,13 @@ SQLite 在初始化文件锁与显式事务内平滑迁移新增第 8 张表 `em
   python3 alloy_cli.py ledger stats [--category 修复]
   ./start.command   # 仅监听 127.0.0.1:8788，自动探测端口并在浏览器打开控制台
   ```
+
+### 8.5 v0.3 HTTP API 与 Apple HIG 双主题控制台契约（`alloy/server.py` + `web/`）
+
+| 方法与路径 | 说明 |
+| --- | --- |
+| `GET /api/health` | 版本 `0.3.0`；新增 `semantic_search: {ready, model, endpoint, detail, cache}` 实时反馈本机 `bge-m3:latest` 就绪状态与 SQLite 向量缓存统计。 |
+| `POST /api/slice` | 新增布尔字段 `semantic_assist` 与有界文本 `query_hint`（≤ 1000 字符），返回标准化 `retrieval_meta: {mode, model, cache_hits, cache_misses, semantic_added, memory_hits, memory_mode, fallback_reason}`。 |
+| `GET /api/memory` | 新增查询参数 `query`（≤ 1000 字符）与 `semantic=1`，支持 RRF 混合语义检索并返回 `retrieval_meta` 及每条事实的 `match_mode / semantic_score / rrf_score`。 |
+| `GET /api/ledger/stats[?category=...]` | 映射 `Storage.route_stats()`，返回各路由 `confidence_tier`（`insufficient` / `preliminary` / `reliable`）及三档统计汇总。 |
+| `web/` 双主题架构 | 默认采用 iOS / iPadOS 浅色毛玻璃（`:root`，`#EEF1F7` 画布 + `rgba(255,255,255,0.88)` 毛玻璃卡片），支持 `html[data-theme="dark"]` 深空磨砂与系统跟随，`localStorage` 首屏零闪烁恢复；代码高亮、Unified Diff、DAG SVG 与账本图表全量由双主题 CSS 自定义变量驱动。 |

@@ -175,6 +175,19 @@ def _summarize_slice_dict(data: dict[str, Any]) -> dict[str, Any]:
     enriched["markdown"] = "\n\n".join(s.header() + s.text for s in section_objs)
     enriched["files"] = list(file_map.values())
     enriched["memory_hits"] = memory_hits
+    raw_meta = enriched.get("retrieval_meta")
+    if not isinstance(raw_meta, dict) or not raw_meta:
+        sem_added = sum(1 for s in section_objs if s.kind == "semantic")
+        enriched["retrieval_meta"] = {
+            "mode": "lexical",
+            "model": None,
+            "cache_hits": 0,
+            "cache_misses": 0,
+            "semantic_added": sem_added,
+            "memory_hits": len(memory_hits),
+            "memory_mode": None,
+            "fallback_reason": None,
+        }
     return enriched
 
 
@@ -772,15 +785,36 @@ class AlloyRequestHandler(BaseHTTPRequestHandler):
                 raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method_not_allowed", "仅支持 GET /api/health")
             force = query.get("refresh", ["0"])[0] in ("1", "true")
             host, port = self.server.server_address[:2]
+            runners_info = self.server.probe_runners(force=force)
+            ollama_info = runners_info.get("ollama_http") or {}
+            bge_ready = bool(ollama_info.get("available") and ollama_info.get("has_bge"))
+            cache_stats = {"entries": 0, "total_bytes": 0, "models": []}
+            if self.server.db_path.is_file():
+                try:
+                    with Storage(self.server.db_path) as db:
+                        cache_stats = db.embedding_cache_stats()
+                except Exception:
+                    pass
             self._send_json(HTTPStatus.OK, {
                 "status": "ok",
                 "service": "alloy",
-                "version": "0.2.0",
+                "version": "0.3.0",
                 "host": host,
                 "port": port,
                 "default_repo": str(PROJECT_ROOT),
                 "data_dir": str(self.server.data_dir),
-                "runners": self.server.probe_runners(force=force),
+                "runners": runners_info,
+                "semantic_search": {
+                    "ready": bge_ready,
+                    "model": "bge-m3:latest",
+                    "endpoint": ollama_info.get("endpoint", "http://127.0.0.1:11434"),
+                    "detail": (
+                        "bge-m3 本地混合语义检索已就绪"
+                        if bge_ready
+                        else "未探测到在线 bge-m3，语义检索将自动无损降级为词法模式"
+                    ),
+                    "cache": cache_stats,
+                },
             })
             return
 
@@ -806,6 +840,16 @@ class AlloyRequestHandler(BaseHTTPRequestHandler):
             include_memory = body.get("include_memory", False)
             if not isinstance(include_memory, bool):
                 raise ApiError(HTTPStatus.BAD_REQUEST, "bad_request", "include_memory 必须是布尔值")
+            semantic_assist = body.get("semantic_assist", False)
+            if not isinstance(semantic_assist, bool):
+                raise ApiError(HTTPStatus.BAD_REQUEST, "bad_request", "semantic_assist 必须是布尔值")
+            query_hint = body.get("query_hint", "")
+            if query_hint is None:
+                query_hint = ""
+            if not isinstance(query_hint, str):
+                raise ApiError(HTTPStatus.BAD_REQUEST, "bad_request", "query_hint 必须是字符串")
+            if len(query_hint) > 1000 or "\x00" in query_hint:
+                raise ApiError(HTTPStatus.BAD_REQUEST, "bad_request", "query_hint 超出 1000 字符上限或包含非法控制字符")
             max_chars = _require_int(body, "max_chars", label="字符预算", default=32000, minimum=1, maximum=500000)
             token_budget = _require_int(body, "token_budget", label="Token 预算", default=8000, minimum=1, maximum=125000)
             req = SliceRequest(
@@ -815,6 +859,8 @@ class AlloyRequestHandler(BaseHTTPRequestHandler):
                 max_chars=max_chars,
                 token_budget=token_budget,
                 include_memory=include_memory,
+                semantic_assist=semantic_assist,
+                query_hint=query_hint.strip(),
             )
             with Storage(self.server.db_path) as db:
                 pack = build_slice(req, storage=db)
@@ -1149,15 +1195,35 @@ class AlloyRequestHandler(BaseHTTPRequestHandler):
                 if category in ("", "all"):
                     category = None
                 include_inactive = query.get("include_inactive", ["0"])[0] in ("1", "true")
+                raw_q = query.get("query", [""])[0]
+                if len(raw_q) > 1000 or "\x00" in raw_q:
+                    raise ApiError(HTTPStatus.BAD_REQUEST, "bad_request", "记忆检索词超出 1000 字符上限或包含非法控制字符")
+                search_q = raw_q.strip()
+                use_semantic = query.get("semantic", ["0"])[0] in ("1", "true")
+                retrieval_meta = None
                 with Storage(self.server.db_path) as db:
                     store = MemoryStore(db)
-                    facts = store.list(target_repo, category=category, include_inactive=include_inactive)
+                    if search_q:
+                        searched = store.search(
+                            target_repo,
+                            search_q,
+                            category=category,
+                            limit=50,
+                            use_semantic=use_semantic,
+                        )
+                        facts = searched["facts"]
+                        retrieval_meta = searched["retrieval_meta"]
+                    else:
+                        facts = store.list(target_repo, category=category, include_inactive=include_inactive)
                     exported = store.export(target_repo)
                 self._send_json(HTTPStatus.OK, {
                     "repo_path": exported["repo_path"],
+                    "query": search_q,
+                    "semantic": use_semantic,
                     "facts": facts,
                     "count": len(facts),
                     "active_total": exported["count"],
+                    "retrieval_meta": retrieval_meta,
                     "markdown": exported["markdown"],
                     "categories": list(FACT_CATEGORIES),
                 })
@@ -1231,6 +1297,31 @@ class AlloyRequestHandler(BaseHTTPRequestHandler):
             with Storage(self.server.db_path) as db:
                 all_rows = db.ledger_summary()
             self._send_json(HTTPStatus.OK, _aggregate_ledger(all_rows, category))
+            return
+
+        if clean_path == "/api/ledger/stats":
+            if method != "GET":
+                raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method_not_allowed", "仅支持 GET /api/ledger/stats")
+            raw_cat = query.get("category", [None])[0]
+            cat_filter = None if raw_cat in (None, "", "all") else raw_cat.strip()
+            with Storage(self.server.db_path) as db:
+                routes = db.route_stats(cat_filter)
+            tier_counts = {"reliable": 0, "preliminary": 0, "insufficient": 0}
+            for item in routes:
+                tier = item.get("confidence_tier", "insufficient")
+                if tier in tier_counts:
+                    tier_counts[tier] += 1
+            self._send_json(HTTPStatus.OK, {
+                "selected_category": cat_filter or "all",
+                "routes": routes,
+                "summary": {
+                    "total_routes": len(routes),
+                    "reliable_count": tier_counts["reliable"],
+                    "preliminary_count": tier_counts["preliminary"],
+                    "insufficient_count": tier_counts["insufficient"],
+                    "policy_note": "样本数 < 3 标记为 insufficient（样本不足，不作自动路由推荐），3–9 为 preliminary，≥ 10 为 reliable。",
+                },
+            })
             return
 
         raise ApiError(HTTPStatus.NOT_FOUND, "not_found", f"未找到 API 路由：{path}")

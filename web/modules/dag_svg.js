@@ -1,82 +1,131 @@
-// 原生交互式 DAG 流水线拓扑渲染器（零外部依赖 SVG，支持条件回退边、重试角标与实时脉冲游标）
+// 原生 SVG 交互式条件 DAG 渲染组件（基于 CSS 自定义变量自适应 Apple iOS 浅色 / 深色双主题）
 
 import { escapeHtml } from "./highlight.js";
 
 const NODE_LABELS = {
-  slice: { title: "AST 切片", sub: "slice" },
-  implement: { title: "生成改码", sub: "implement" },
-  test: { title: "统一验收", sub: "test" },
-  fix: { title: "回退修复", sub: "fix" },
-  review: { title: "只读审查", sub: "review" },
-  completed: { title: "交付完成", sub: "completed" },
+  slice: { title: "1. 切片", sub: "AST / 多语言" },
+  implement: { title: "2. 改码", sub: "生成补丁" },
+  test: { title: "3. 验收", sub: "运行测试" },
+  fix: { title: "4. 修复", sub: "回退消错" },
+  review: { title: "5. 审查", sub: "只读门禁" },
+  completed: { title: "完成", sub: "闭环通过" },
 };
 
 const STATE_PALETTE = {
-  idle: { stroke: "rgba(148,163,184,0.28)", bg: "#121622", badgeBg: "rgba(148,163,184,0.14)", badgeText: "#94a3b8", text: "待命" },
-  running: { stroke: "#22d3ee", bg: "rgba(34,211,238,0.10)", badgeBg: "rgba(34,211,238,0.2)", badgeText: "#67e8f9", text: "执行中" },
-  queued: { stroke: "#818cf8", bg: "rgba(99,102,241,0.12)", badgeBg: "rgba(99,102,241,0.22)", badgeText: "#c7d2fe", text: "排队中" },
-  awaiting_handoff: { stroke: "#fbbf24", bg: "rgba(251,191,36,0.10)", badgeBg: "rgba(251,191,36,0.2)", badgeText: "#fde68a", text: "待交接" },
-  interrupted: { stroke: "#fb923c", bg: "rgba(251,146,60,0.12)", badgeBg: "rgba(251,146,60,0.22)", badgeText: "#fed7aa", text: "已中断" },
-  finished: { stroke: "#34d399", bg: "rgba(16,185,129,0.09)", badgeBg: "rgba(16,185,129,0.2)", badgeText: "#6ee7b7", text: "已通过" },
-  warn: { stroke: "#fbbf24", bg: "rgba(251,191,36,0.08)", badgeBg: "rgba(251,191,36,0.18)", badgeText: "#fde68a", text: "触发回退" },
-  halted: { stroke: "#f43f5e", bg: "rgba(244,63,94,0.11)", badgeBg: "rgba(244,63,94,0.22)", badgeText: "#fda4af", text: "已熔断" },
+  idle: {
+    bg: "var(--dag-idle-bg)",
+    stroke: "var(--dag-idle-stroke)",
+    badgeBg: "var(--dag-idle-badge-bg)",
+    badgeText: "var(--dag-idle-badge-text)",
+    text: "待命",
+  },
+  queued: {
+    bg: "var(--dag-queued-bg)",
+    stroke: "var(--dag-queued-stroke)",
+    badgeBg: "var(--dag-queued-badge-bg)",
+    badgeText: "var(--dag-queued-badge-text)",
+    text: "排队中",
+  },
+  running: {
+    bg: "var(--dag-running-bg)",
+    stroke: "var(--dag-running-stroke)",
+    badgeBg: "var(--dag-running-badge-bg)",
+    badgeText: "var(--dag-running-badge-text)",
+    text: "执行中",
+  },
+  awaiting_handoff: {
+    bg: "var(--dag-handoff-bg)",
+    stroke: "var(--dag-handoff-stroke)",
+    badgeBg: "var(--dag-handoff-badge-bg)",
+    badgeText: "var(--dag-handoff-badge-text)",
+    text: "待交接",
+  },
+  interrupted: {
+    bg: "var(--dag-warn-bg)",
+    stroke: "var(--dag-warn-stroke)",
+    badgeBg: "var(--dag-warn-badge-bg)",
+    badgeText: "var(--dag-warn-badge-text)",
+    text: "已中断",
+  },
+  finished: {
+    bg: "var(--dag-done-bg)",
+    stroke: "var(--dag-done-stroke)",
+    badgeBg: "var(--dag-done-badge-bg)",
+    badgeText: "var(--dag-done-badge-text)",
+    text: "已通过",
+  },
+  warn: {
+    bg: "var(--dag-warn-bg)",
+    stroke: "var(--dag-warn-stroke)",
+    badgeBg: "var(--dag-warn-badge-bg)",
+    badgeText: "var(--dag-warn-badge-text)",
+    text: "触发回退",
+  },
+  halted: {
+    bg: "var(--dag-halted-bg)",
+    stroke: "var(--dag-halted-stroke)",
+    badgeBg: "var(--dag-halted-badge-bg)",
+    badgeText: "var(--dag-halted-badge-text)",
+    text: "已熔断",
+  },
 };
 
-function computeLayout(nodes, edges, entry) {
+function computeLayout(nodes, edges, entryId) {
   const ids = nodes.map((n) => n.id);
-  const isCanonical =
-    ids.length <= 6 &&
-    ids.every((id) => ["slice", "implement", "test", "fix", "review"].includes(id));
+  const canonical = ["slice", "implement", "test", "fix", "review"];
+  const isDefaultTopology = canonical.every((k) => ids.includes(k)) && ids.length === 5;
 
-  if (isCanonical) {
-    const spine = ["slice", "implement", "test", "review", "completed"].filter(
-      (id) => id === "completed" || ids.includes(id)
-    );
-    const coords = {};
-    const startX = 28;
-    const gapX = 186;
-    spine.forEach((id, idx) => {
-      coords[id] = { x: startX + idx * gapX, y: 36 };
-    });
-    if (ids.includes("fix")) {
-      const testX = coords.test ? coords.test.x : startX + 2 * gapX;
-      const revX = coords.review ? coords.review.x : testX + gapX;
-      coords.fix = { x: Math.round((testX + revX) / 2), y: 164 };
-    }
-    const width = Math.max(820, startX * 2 + (spine.length - 1) * gapX + 148);
-    const height = ids.includes("fix") ? 256 : 138;
-    return { coords, width, height };
+  if (isDefaultTopology) {
+    return {
+      coords: {
+        slice: { x: 26, y: 34 },
+        implement: { x: 214, y: 34 },
+        test: { x: 402, y: 34 },
+        review: { x: 590, y: 34 },
+        completed: { x: 778, y: 34 },
+        fix: { x: 402, y: 158 },
+      },
+      width: 948,
+      height: 248,
+    };
   }
 
-  // 自定义拓扑回退布局：按距入口最短前向距离分层
-  const allIds = [...ids, "completed"];
-  const dist = { [entry]: 0 };
-  const forwardEdges = edges.filter((e) => e.max_retries === undefined || e.max_retries === null);
-  for (let iter = 0; iter < allIds.length; iter += 1) {
-    for (const e of forwardEdges) {
-      if (dist[e.from] !== undefined) {
-        dist[e.to] = Math.max(dist[e.to] ?? 0, dist[e.from] + 1);
+  const forwardAdj = new Map(ids.map((id) => [id, []]));
+  for (const e of edges) {
+    if (e.max_retries === undefined || e.max_retries === null) {
+      if (forwardAdj.has(e.from)) forwardAdj.get(e.from).push(e.to);
+    }
+  }
+  const rank = new Map([[entryId, 0]]);
+  const queue = [entryId];
+  while (queue.length) {
+    const cur = queue.shift();
+    const r = rank.get(cur) || 0;
+    for (const nxt of forwardAdj.get(cur) || []) {
+      if ((rank.get(nxt) ?? -1) < r + 1 && r < 12) {
+        rank.set(nxt, r + 1);
+        queue.push(nxt);
       }
     }
   }
-  const layers = {};
-  allIds.forEach((id, i) => {
-    const d = dist[id] ?? i;
-    (layers[d] = layers[d] || []).push(id);
-  });
+  const columns = new Map();
+  for (const id of [...ids, "completed"]) {
+    const col = id === "completed" ? Math.max(1, ...rank.values()) + 1 : (rank.get(id) ?? 1);
+    if (!columns.has(col)) columns.set(col, []);
+    columns.get(col).push(id);
+  }
   const coords = {};
-  const sortedLayers = Object.keys(layers).map(Number).sort((a, b) => a - b);
+  const maxCol = Math.max(...columns.keys());
   let maxRows = 1;
-  sortedLayers.forEach((layerIdx, colIdx) => {
-    const col = layers[layerIdx];
-    maxRows = Math.max(maxRows, col.length);
-    col.forEach((id, rowIdx) => {
-      coords[id] = { x: 28 + colIdx * 184, y: 34 + rowIdx * 116 };
+  for (const [col, list] of columns.entries()) {
+    maxRows = Math.max(maxRows, list.length);
+    list.forEach((id, rowIdx) => {
+      coords[id] = { x: 26 + col * 186, y: 34 + rowIdx * 116 };
     });
-  });
+  }
   return {
     coords,
-    width: Math.max(760, 60 + sortedLayers.length * 184),
+    width: Math.max(760, (maxCol + 1) * 186 + 40),
     height: Math.max(140, 50 + maxRows * 116),
   };
 }
@@ -137,9 +186,8 @@ export function renderPipelineDagSvg(run, selectedNodeId = null) {
 
   const { coords, width, height } = computeLayout(nodes, edges, def.entry || "slice");
   const nodeW = 144;
-  const nodeH = 66;
+  const nodeH = 68;
 
-  // 绘制有向边与条件回退边
   const edgePaths = edges.map((edge) => {
     const a = coords[edge.from];
     const b = coords[edge.to];
@@ -154,7 +202,6 @@ export function renderPipelineDagSvg(run, selectedNodeId = null) {
     let labelY = 0;
 
     if (Math.abs(a.y - b.y) < 10 && b.x > a.x) {
-      // 主干水平前向边
       const x1 = a.x + nodeW;
       const y1 = a.y + nodeH / 2;
       const x2 = b.x - 6;
@@ -163,7 +210,6 @@ export function renderPipelineDagSvg(run, selectedNodeId = null) {
       labelX = (x1 + x2) / 2;
       labelY = y1 - 8;
     } else if (isRetryBackEdge) {
-      // 从 test / review 向下回退到 fix
       const x1 = a.x + nodeW * 0.62;
       const y1 = a.y + nodeH;
       const x2 = b.x + (edge.from === "review" ? nodeW : nodeW * 0.35);
@@ -173,87 +219,75 @@ export function renderPipelineDagSvg(run, selectedNodeId = null) {
         ? `M ${x1} ${y1} C ${x1} ${b.y + nodeH * 0.5}, ${x2 + 34} ${b.y + nodeH * 0.5}, ${x2 + 5} ${y2}`
         : `M ${x1} ${y1} C ${x1} ${cy}, ${x2} ${cy - 18}, ${x2} ${y2}`;
       labelX = (x1 + x2) / 2 + (edge.from === "review" ? 20 : 12);
-      labelY = (y1 + y2) / 2 + 4;
+      labelY = (y1 + y2) / 2 + (edge.from === "review" ? 16 : 4);
     } else if (isReturnFromFix) {
-      // 从 fix 左上返回 test 重新验收
-      const x1 = a.x;
-      const y1 = a.y + nodeH * 0.5;
-      const x2 = b.x + nodeW * 0.28;
+      const x1 = a.x + nodeW * 0.25;
+      const y1 = a.y;
+      const x2 = b.x + nodeW * 0.25;
       const y2 = b.y + nodeH + 5;
-      d = `M ${x1} ${y1} C ${x2} ${y1}, ${x2} ${y2 + 28}, ${x2} ${y2}`;
-      labelX = x2 - 26;
-      labelY = (y1 + y2) / 2 + 8;
+      d = `M ${x1} ${y1} C ${x1 - 24} ${(y1 + y2) / 2}, ${x2 - 24} ${(y1 + y2) / 2}, ${x2} ${y2}`;
+      labelX = x1 - 28;
+      labelY = (y1 + y2) / 2 + 3;
     } else {
-      const x1 = a.x + nodeW / 2;
-      const y1 = a.y + nodeH;
-      const x2 = b.x + nodeW / 2;
-      const y2 = b.y - 6;
-      d = `M ${x1} ${y1} C ${x1} ${(y1 + y2) / 2}, ${x2} ${(y1 + y2) / 2}, ${x2} ${y2}`;
-      labelX = (x1 + x2) / 2;
-      labelY = (y1 + y2) / 2;
+      const x1 = a.x + nodeW;
+      const y1 = a.y + nodeH / 2;
+      const x2 = b.x;
+      const y2 = b.y + nodeH / 2;
+      const mx = (x1 + x2) / 2;
+      d = `M ${x1} ${y1} C ${mx} ${y1}, ${mx} ${y2}, ${x2} ${y2}`;
+      labelX = mx;
+      labelY = (y1 + y2) / 2 - 6;
     }
 
     const stroke = isRetryBackEdge
-      ? (edgeRetryUsed > 0 ? "#fbbf24" : "rgba(251,191,36,0.42)")
-      : isReturnFromFix
-        ? "rgba(129,140,248,0.55)"
-        : "rgba(148,163,184,0.42)";
-    const dash = isRetryBackEdge ? 'stroke-dasharray="5 4"' : "";
+      ? (edgeRetryUsed > 0 ? "var(--ios-orange)" : "var(--dag-edge-retry)")
+      : "var(--dag-edge-line)";
+    const dash = isRetryBackEdge ? 'stroke-dasharray="4 3"' : "";
     const marker = isRetryBackEdge ? "url(#dagArrowAmber)" : "url(#dagArrow)";
-
-    let edgeTag = "";
-    if (isRetryBackEdge) {
-      const condText = edge.on === "failure" ? "失败回退" : "阻断回退";
-      edgeTag = `
-        <g transform="translate(${labelX}, ${labelY})">
-          <rect x="-44" y="-10" width="88" height="18" rx="9" fill="#131722" stroke="${stroke}" stroke-width="1" />
-          <text x="0" y="2.5" text-anchor="middle" fill="#fde68a" font-size="9.5" font-family="SF Mono, monospace">${condText} ${edgeRetryUsed}/${edge.max_retries}</text>
-        </g>
-      `;
-    } else if (isReturnFromFix) {
-      edgeTag = `<text x="${labelX}" y="${labelY}" text-anchor="middle" fill="#a5b4fc" font-size="9.5">重测</text>`;
-    }
+    const caption = isRetryBackEdge
+      ? `${edge.on} (${edgeRetryUsed}/${edge.max_retries})`
+      : edge.on;
 
     return `
       <g>
-        <path d="${d}" fill="none" stroke="${stroke}" stroke-width="1.65" ${dash} marker-end="${marker}" />
-        ${edgeTag}
+        <path d="${d}" fill="none" stroke="${stroke}" stroke-width="${edgeRetryUsed > 0 ? 1.9 : 1.45}" ${dash} marker-end="${marker}" />
+        <text x="${labelX}" y="${labelY}" text-anchor="middle" fill="${isRetryBackEdge ? "var(--ios-orange)" : "var(--dag-edge-label)"}" font-size="10" font-weight="500" font-family="SF Mono, ui-monospace, monospace">${escapeHtml(caption)}</text>
       </g>
     `;
   }).join("");
 
-  // 绘制节点卡片（包含虚拟终点 completed）
-  const renderList = [
+  const allNodes = [
     ...nodes,
-    { id: "completed", kind: "completed" },
+    { id: "completed", kind: "completed", runner_type: null, model_name: null },
   ];
 
-  const nodeBoxes = renderList.map((n) => {
+  const nodeBoxes = allNodes.map((n) => {
     const pos = coords[n.id];
     if (!pos) return "";
     const vis = resolveNodeVisual(n.id, run, stepsByNode);
-    const meta = NODE_LABELS[n.kind] || { title: n.id, sub: n.kind };
+    const meta = NODE_LABELS[n.id] || { title: n.id, sub: n.kind };
     const stageRetries = retries[`stage:${n.id}`] || 0;
     const stepHits = (stepsByNode[n.id] || []).length;
     const isSelected = selectedNodeId === n.id;
-    const isPulsing = run.current_node === n.id && (run.status === "running" || run.status === "queued");
+    const isCurrent = run.current_node === n.id;
+    const isPulsing = isCurrent && (run.status === "running" || run.status === "queued");
 
     const runnerCaption = n.id === "completed"
-      ? (run.status === "completed" ? "全部门禁通过" : "出口门禁")
+      ? "目标达成"
       : n.runner_type
-        ? `${n.runner_type === "handoff_pack" ? "handoff" : n.runner_type === "codex_cli" ? "codex" : "ollama"} · ${(n.model_name || "").slice(0, 12)}`
-        : "本机确定性执行";
+        ? `${n.runner_type === "handoff_pack" ? "人工交接" : n.runner_type === "ollama_http" ? "Ollama" : "Codex"} · ${(n.model_name || "").slice(0, 11)}`
+        : meta.sub;
 
     const retryPill = stageRetries > 0
-      ? `<g transform="translate(${nodeW - 48}, -9)">
-           <rect width="46" height="16" rx="8" fill="#451a03" stroke="#f59e0b" stroke-width="1" />
-           <text x="23" y="11" text-anchor="middle" fill="#fcd34d" font-size="9.2" font-family="SF Mono, monospace">重试 ${stageRetries}</text>
+      ? `<g transform="translate(${nodeW - 48}, ${nodeH - 20})">
+           <rect width="42" height="15" rx="7.5" fill="var(--dag-warn-badge-bg)" stroke="var(--dag-warn-stroke)" />
+           <text x="21" y="10.8" text-anchor="middle" fill="var(--dag-warn-badge-text)" font-size="9" font-weight="600" font-family="SF Mono, ui-monospace, monospace">重试 ${stageRetries}</text>
          </g>`
       : "";
 
     const pulseHalo = isPulsing
-      ? `<rect x="-3" y="-3" width="${nodeW + 6}" height="${nodeH + 6}" rx="13" fill="none" stroke="#22d3ee" stroke-opacity="0.45" stroke-width="2">
-           <animate attributeName="stroke-opacity" values="0.65;0.12;0.65" dur="1.6s" repeatCount="indefinite" />
+      ? `<rect x="-3" y="-3" width="${nodeW + 6}" height="${nodeH + 6}" rx="17" fill="none" stroke="var(--ios-blue)" stroke-opacity="0.5" stroke-width="2">
+           <animate attributeName="stroke-opacity" values="0.7;0.15;0.7" dur="1.6s" repeatCount="indefinite" />
          </rect>`
       : "";
 
@@ -261,16 +295,16 @@ export function renderPipelineDagSvg(run, selectedNodeId = null) {
       <g class="dag-svg-node" data-action="select-dag-node" data-node-id="${escapeHtml(n.id)}"
          transform="translate(${pos.x}, ${pos.y})" style="cursor:pointer">
         ${pulseHalo}
-        <rect width="${nodeW}" height="${nodeH}" rx="10"
+        <rect width="${nodeW}" height="${nodeH}" rx="14"
               fill="${vis.bg}"
-              stroke="${isSelected ? "#818cf8" : vis.stroke}"
-              stroke-width="${isSelected ? "2.2" : "1.4"}" />
-        <text x="11" y="22" fill="#f8fafc" font-size="12" font-weight="700">${escapeHtml(meta.title)}</text>
-        <rect x="${nodeW - 56}" y="9" width="46" height="17" rx="8.5" fill="${vis.badgeBg}" />
-        <text x="${nodeW - 33}" y="20.5" text-anchor="middle" fill="${vis.badgeText}" font-size="9.5" font-weight="600">${escapeHtml(vis.text)}</text>
+              stroke="${isSelected ? "var(--ios-blue)" : vis.stroke}"
+              stroke-width="${isSelected ? "2.2" : "1.35"}" />
+        <text x="12" y="23" fill="var(--dag-node-title)" font-size="12" font-weight="700">${escapeHtml(meta.title)}</text>
+        <rect x="${nodeW - 56}" y="9" width="46" height="18" rx="9" fill="${vis.badgeBg}" />
+        <text x="${nodeW - 33}" y="21" text-anchor="middle" fill="${vis.badgeText}" font-size="9.5" font-weight="600">${escapeHtml(vis.text)}</text>
 
-        <text x="11" y="42" fill="#94a3b8" font-size="10" font-family="SF Mono, monospace">${escapeHtml(runnerCaption)}</text>
-        <text x="11" y="56" fill="#64748b" font-size="9.5" font-family="SF Mono, monospace">#${escapeHtml(n.id)}${stepHits ? ` · ${stepHits}次` : ""}</text>
+        <text x="12" y="43" fill="var(--dag-node-sub)" font-size="10" font-family="SF Mono, ui-monospace, monospace">${escapeHtml(runnerCaption)}</text>
+        <text x="12" y="57" fill="var(--dag-node-foot)" font-size="9.5" font-family="SF Mono, ui-monospace, monospace">#${escapeHtml(n.id)}${stepHits ? ` · ${stepHits}次` : ""}</text>
         ${retryPill}
       </g>
     `;
@@ -280,10 +314,10 @@ export function renderPipelineDagSvg(run, selectedNodeId = null) {
     <svg viewBox="0 0 ${width} ${height}" role="img" aria-label="DAG 流水线状态拓扑图">
       <defs>
         <marker id="dagArrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-          <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="rgba(148,163,184,0.65)" />
+          <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="var(--dag-arrow-fill)" />
         </marker>
         <marker id="dagArrowAmber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-          <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#fbbf24" />
+          <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="var(--ios-orange)" />
         </marker>
       </defs>
       ${edgePaths}

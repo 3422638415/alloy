@@ -21,8 +21,14 @@ data/
 
 # macOS 与编辑器
 .DS_Store
+**/.DS_Store
 .vscode/
 .idea/
+
+# 测试覆盖率与临时日志
+.coverage
+htmlcov/
+*.log
 
 # Node（如后续使用）
 node_modules/

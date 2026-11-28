@@ -14,6 +14,7 @@ from .storage import Storage
 
 DEFAULT_RRF_K = 60
 DEFAULT_MIN_SEMANTIC_SCORE = 0.25
+MAX_VECTOR_DIM = 8192
 
 
 def content_hash(text: str) -> str:
@@ -22,10 +23,11 @@ def content_hash(text: str) -> str:
 
 
 def sanitize_for_embedding(text: str, repo_path: Path | str | None = None) -> str:
-    """在发送给本机嵌入模型与落盘缓存前，强制脱敏密钥、环境变量值与隐私路径。"""
+    """在发送给本机嵌入模型与落盘缓存前，预截断超长输入并强制脱敏密钥、环境变量值与隐私路径。"""
     from .memory import sanitize_fact_text
 
-    clean, _ = sanitize_fact_text(text or "", repo_path)
+    bounded = (text or "")[: EMBED_MAX_TEXT_CHARS * 4]
+    clean, _ = sanitize_fact_text(bounded, repo_path)
     return clean.strip()[:EMBED_MAX_TEXT_CHARS]
 
 
@@ -50,6 +52,8 @@ def l2_normalize(vector: list[float] | tuple[float, ...] | array) -> list[float]
 
 def encode_vector(vector: list[float] | tuple[float, ...]) -> tuple[int, bytes]:
     """将向量 L2 归一化并以小端 float32 array('f') 紧凑编码为二进制 BLOB。"""
+    if len(vector) > MAX_VECTOR_DIM:
+        raise ValueError(f"向量维度超过安全上限 {MAX_VECTOR_DIM}")
     normalized = l2_normalize(vector)
     arr = array("f", normalized)
     if sys.byteorder != "little":
@@ -59,8 +63,8 @@ def encode_vector(vector: list[float] | tuple[float, ...]) -> tuple[int, bytes]:
 
 def decode_vector(dim: int, blob: bytes) -> array:
     """从 SQLite BLOB 解码为本机字节序 float32 array('f')。"""
-    if dim <= 0 or len(blob) != dim * 4:
-        raise ValueError("向量缓存维度与字节长度不匹配")
+    if dim <= 0 or dim > MAX_VECTOR_DIM or len(blob) != dim * 4:
+        raise ValueError("向量缓存维度越界或与字节长度不匹配")
     arr = array("f")
     arr.frombytes(blob)
     if sys.byteorder != "little":

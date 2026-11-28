@@ -94,13 +94,41 @@ const state = {
   memoryCat: "all",
   memoryData: null,
 
-  // 侧滑抽屉与效能账本
+  // 侧滑抽屉、主题与效能账本
+  themePref: "light",
   activeArtifactText: "",
   ledgerCategory: "all",
   ledgerData: null,
+  routeStatsData: null,
 };
 
 const $ = (id) => document.getElementById(id);
+
+function resolveEffectiveTheme(pref) {
+  if (pref === "dark") return "dark";
+  if (pref === "system") {
+    return window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+  }
+  return "light";
+}
+
+function applyThemePref(pref, persist = true) {
+  const normalized = ["light", "dark", "system"].includes(pref) ? pref : "light";
+  state.themePref = normalized;
+  const effective = resolveEffectiveTheme(normalized);
+  document.documentElement.setAttribute("data-theme", effective);
+  document.documentElement.setAttribute("data-theme-pref", normalized);
+  if (persist) {
+    try {
+      localStorage.setItem("alloy_theme_pref", normalized);
+    } catch {
+      // 忽略隐私窗口限制
+    }
+  }
+  document.querySelectorAll("[data-action='set-theme']").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.themePref === normalized);
+  });
+}
 
 async function apiFetch(path, options = {}) {
   const init = {
@@ -419,23 +447,32 @@ async function loadHealth(force = false) {
     }
 
     updateRunnerPill("pill-codex", "meta-codex", data.runners?.codex_cli, (info, ok) => ({
-      short: ok ? (info.version || "已就绪") : "未检测到",
+      short: ok ? String(info.version || "就绪").replace(/^codex-cli\s+/i, "").split("-")[0] : "离线",
       tooltip: ok ? `路径：${info.executable}\n版本：${info.version}` : (info?.detail || "不可用"),
     }));
 
     updateRunnerPill("pill-ollama", "meta-ollama", data.runners?.ollama_http, (info, ok) => {
       if (!ok) {
-        return { short: "未启动", tooltip: `${info?.endpoint || ""}\n${info?.detail || ""}` };
+        return { short: "离线", tooltip: `${info?.endpoint || ""}\n${info?.detail || ""}` };
       }
-      const models = info.models || [];
+      const models = (info.models || []).filter((m) => !m.startsWith("bge-"));
       return {
-        short: models.length ? models.join(" · ") : "在线 (无模型)",
-        tooltip: `Ollama 接口：${info.endpoint}\n已安装模型：${models.join(", ") || "无"}`,
+        short: models.length ? models[0].replace(/:latest$/, "") : "在线",
+        tooltip: `Ollama 接口：${info.endpoint}\n已安装模型：${(info.models || []).join(", ") || "无"}`,
+      };
+    });
+
+    const sem = data.semantic_search || {};
+    updateRunnerPill("pill-bge", "meta-bge", { available: Boolean(sem.ready), ...sem }, (info, ok) => {
+      const cacheEntries = Number(info?.cache?.entries || 0);
+      return {
+        short: ok ? (cacheEntries > 0 ? `缓存 ${cacheEntries}` : "就绪") : "降级",
+        tooltip: `${info?.detail || ""}\n模型：${info?.model || "bge-m3:latest"}\n增量向量缓存：${cacheEntries} 条`,
       };
     });
 
     updateRunnerPill("pill-handoff", "meta-handoff", data.runners?.handoff_pack, (info) => ({
-      short: "零 Key 交接就绪",
+      short: "就绪",
       tooltip: `Antigravity / Carbon 交接目录：${info?.handoff_dir || ""}`,
     }));
 
@@ -558,6 +595,36 @@ function renderSliceView(slice) {
   const slicedWidth = fullTok > 0 ? Math.min(100, Math.max(3, (slicedTok / fullTok) * 100)) : 0;
   $("bar-sliced-fill").style.width = `${slicedWidth.toFixed(1)}%`;
 
+  // v0.3 语义混合检索与增量向量缓存反馈条
+  const retBar = $("slice-retrieval-bar");
+  const rMeta = slice.retrieval_meta || null;
+  if (rMeta) {
+    retBar.hidden = false;
+    const mode = rMeta.mode || "lexical";
+    const totalLookups = Number(rMeta.cache_hits || 0) + Number(rMeta.cache_misses || 0);
+    const modeBadge = mode === "hybrid"
+      ? `<span class="retrieval-mode-pill mode-hybrid">混合召回 (Hybrid RRF · ${escapeHtml(rMeta.model || "bge-m3")})</span>`
+      : mode === "lexical_fallback"
+        ? `<span class="retrieval-mode-pill mode-fallback">离线词法降级 (Lexical Fallback)</span>`
+        : `<span class="retrieval-mode-pill mode-lexical">静态词法检索 (Lexical)</span>`;
+    const cacheText = totalLookups > 0
+      ? `<span class="meta-tag">向量缓存命中 ${rMeta.cache_hits} / ${totalLookups}</span>`
+      : "";
+    const semAddedText = mode === "hybrid"
+      ? `<span class="meta-tag">语义补充 ${Number(rMeta.semantic_added || 0)} 处跨文件签名</span>`
+      : "";
+    const fallbackHint = rMeta.fallback_reason
+      ? `<span class="text-tone-orange" style="font-size:11.5px">${escapeHtml(rMeta.fallback_reason)}</span>`
+      : "";
+    retBar.innerHTML = `
+      <div class="toolbar-actions">${modeBadge}${semAddedText}${cacheText}</div>
+      ${fallbackHint}
+    `;
+  } else {
+    retBar.hidden = true;
+    retBar.innerHTML = "";
+  }
+
   const sections = slice.sections || [];
   const kindCounts = {};
   sections.forEach((s) => {
@@ -584,14 +651,14 @@ function renderSliceView(slice) {
     memBox.hidden = false;
     memBox.innerHTML = `
       <div class="label-row">
-        <span class="section-caption" style="color:#d8b4fe">已自动挂载关联项目记忆（${hits.length} 条计入预算头部）</span>
+        <span class="section-caption text-tone-purple">已自动挂载关联项目记忆（${hits.length} 条计入预算头部）</span>
       </div>
       ${hits.map((h) => {
         const catMeta = FACT_CAT_LABELS[h.category] || { text: h.category, cls: "kind-memory" };
         return `
           <div class="memory-hit-item">
             <span class="kind-badge ${catMeta.cls}">${escapeHtml(catMeta.text)}</span>
-            <code class="mono" style="color:#e9d5ff">${escapeHtml(h.key)}</code>
+            <code class="mono text-tone-purple">${escapeHtml(h.key)}</code>
             <span>${escapeHtml(h.summary)}</span>
           </div>
         `;
@@ -710,12 +777,14 @@ async function submitSlice(ev) {
       targets: state.sliceTargets,
       error_stack: $("slice-error-stack").value,
       include_memory: Boolean($("slice-include-memory").checked),
+      semantic_assist: Boolean($("slice-semantic-assist").checked),
+      query_hint: $("slice-query-hint").value.trim(),
       token_budget: Number($("slice-token-budget").value) || 8000,
       max_chars: Number($("slice-max-chars").value) || 32000,
     };
     const result = await apiFetch("/api/slice", { method: "POST", body: payload });
     renderSliceView(result);
-    await loadSliceHistory();
+    await Promise.all([loadSliceHistory(), loadHealth(false)]);
     showToast("最小上下文切片已生成并落库", "success");
   } catch (err) {
     showToast(`切片失败：${err.message}`, "error");
@@ -1393,7 +1462,7 @@ function renderPipelineResumeDock(pipe) {
 
     return `
       <div class="panel pipe-action-dock" id="pipe-handoff-dock">
-        <div class="eyebrow" style="color:var(--amber-400)">AWAITING HANDOFF · 节点 #${pipe.step_count} (${escapeHtml(curNode.id)}) 暂停等待交接</div>
+        <div class="eyebrow text-tone-orange">AWAITING HANDOFF · 节点 #${pipe.step_count} (${escapeHtml(curNode.id)}) 暂停等待交接</div>
         <h3 class="panel-title">
           ${isReview
             ? "人工只读审查门禁：请核查当前流水线工作区改动（审查期间严禁修改工作区文件），填写结论后恢复"
@@ -1438,7 +1507,7 @@ function renderPipelineResumeDock(pipe) {
   if (pipe.status === "interrupted") {
     return `
       <div class="panel pipe-action-dock interrupted-dock" id="pipe-interrupted-dock">
-        <div class="eyebrow" style="color:#fb923c">INTERRUPTED RECOVERY · 崩溃恢复保护</div>
+        <div class="eyebrow text-tone-red">INTERRUPTED RECOVERY · 崩溃恢复保护</div>
         <h3 class="panel-title">检测到上次运行在节点 <code>${escapeHtml(pipe.current_node)}</code> 中断，引擎不会自动重放</h3>
         <p class="panel-desc">请先核查隔离工作区 <code>${escapeHtml(pipe.worktree_path)}</code> 中已落地的文件改动与剩余预算；确认安全后点击下方按钮显式重放当前节点（将消耗 1 次阶段重试额度）。</p>
         <div class="review-resume-form">
@@ -1532,7 +1601,7 @@ function renderActivePipeline() {
             ` : ""}
           </div>
         </div>
-        ${step.review_comments ? `<div style="font-size:12px;color:#a7f3d0">审查意见：${escapeHtml(step.review_comments)}</div>` : ""}
+        ${step.review_comments ? `<div class="text-tone-green" style="font-size:12px">审查意见：${escapeHtml(step.review_comments)}</div>` : ""}
         ${step.diff_stat ? `<pre class="raw-markdown-box mono" style="padding:7px 10px;font-size:11px">${escapeHtml(step.diff_stat.trim())}</pre>` : ""}
         ${step.output ? `
           <details class="optional-details">
@@ -1555,7 +1624,7 @@ function renderActivePipeline() {
             <span class="meta-tag">游标：${escapeHtml(pipe.current_node)}</span>
             <span class="meta-tag">基准：${escapeHtml((pipe.base_commit || "").slice(0, 8))}</span>
           </div>
-          ${pipe.reason ? `<p class="run-prompt-text" style="color:#fda4af">终止/熔断原因：${escapeHtml(pipe.reason)}</p>` : ""}
+          ${pipe.reason ? `<p class="run-prompt-text text-tone-red">终止/熔断原因：${escapeHtml(pipe.reason)}</p>` : ""}
           <div class="run-meta-chips" style="margin-top:8px">
             <span class="meta-tag">目标：${escapeHtml((pipe.targets || []).join(", "))}</span>
             <span class="meta-tag">验收：${escapeHtml((pipe.test_cmd || []).join(" "))}</span>
@@ -1701,6 +1770,28 @@ function renderMemoryView(data) {
   $("memory-repo-input").value = data.repo_path || $("memory-repo-input").value;
   $("memory-count-badge").textContent = `${data.count || 0} 条记忆`;
 
+  const retPill = $("memory-retrieval-pill");
+  const rMeta = data.retrieval_meta;
+  if (retPill) {
+    if (data.query && rMeta) {
+      retPill.hidden = false;
+      const mode = rMeta.match_mode || "lexical";
+      const totalLookups = Number(rMeta.cache_hits || 0) + Number(rMeta.cache_misses || 0);
+      retPill.className = `retrieval-mode-pill ${mode === "hybrid" ? "mode-hybrid" : mode === "lexical_fallback" ? "mode-fallback" : "mode-lexical"}`;
+      if (mode === "hybrid") {
+        retPill.textContent = `混合召回 · 缓存命中 ${rMeta.cache_hits}/${totalLookups}`;
+      } else if (mode === "lexical_fallback") {
+        retPill.textContent = "离线降级 · 关键词匹配";
+      } else {
+        retPill.textContent = "关键词检索";
+      }
+      retPill.title = rMeta.fallback_reason || `检索模型：${rMeta.model || "lexical"}`;
+    } else {
+      retPill.hidden = true;
+      retPill.textContent = "";
+    }
+  }
+
   document.querySelectorAll("[data-action='filter-memory-cat']").forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.cat === state.memoryCat);
   });
@@ -1710,8 +1801,8 @@ function renderMemoryView(data) {
   if (!facts.length) {
     wrap.innerHTML = `
       <div class="empty-state">
-        <h4>当前筛选下暂无项目记忆</h4>
-        <p>可在左侧选择从近期提交、盲评胜者或已完成流水线一键提炼结构化记忆。</p>
+        <h4>${data.query ? "未检索到匹配的项目记忆" : "当前筛选下暂无项目记忆"}</h4>
+        <p>${data.query ? "可尝试更换自然语言关键词或清空搜索框查看全部活跃事实。" : "可在左侧选择从近期提交、盲评胜者或已完成流水线一键提炼结构化记忆。"}</p>
       </div>
     `;
     return;
@@ -1719,6 +1810,17 @@ function renderMemoryView(data) {
 
   wrap.innerHTML = facts.map((f) => {
     const catMeta = FACT_CAT_LABELS[f.category] || { text: f.category, cls: "kind-history" };
+    let matchBadge = "";
+    if (f.match_mode === "hybrid") {
+      const cosStr = f.semantic_score !== null && f.semantic_score !== undefined
+        ? ` · cos ${Number(f.semantic_score).toFixed(2)}`
+        : "";
+      matchBadge = `<span class="retrieval-mode-pill mode-hybrid">混合召回${cosStr}</span>`;
+    } else if (f.match_mode === "lexical_fallback") {
+      matchBadge = `<span class="retrieval-mode-pill mode-fallback">离线降级 · 关键词</span>`;
+    } else if (f.match_mode === "lexical") {
+      matchBadge = `<span class="retrieval-mode-pill mode-lexical">关键词</span>`;
+    }
     return `
       <div class="fact-card">
         <div class="fact-main">
@@ -1726,6 +1828,7 @@ function renderMemoryView(data) {
             <span class="kind-badge ${catMeta.cls}">${escapeHtml(catMeta.text)}</span>
             <span class="fact-key">${escapeHtml(f.key)}</span>
             <span class="meta-tag">置信度 ${(Number(f.confidence || 0) * 100).toFixed(0)}%</span>
+            ${matchBadge}
           </div>
           <p class="fact-summary">${escapeHtml(f.summary)}</p>
           <span class="fact-sub">来源：${escapeHtml(f.source_ref)} ｜ 更新于：${escapeHtml((f.updated_at || "").slice(0, 19).replace("T", " "))}</span>
@@ -1745,8 +1848,16 @@ async function loadMemoryFacts() {
     const catParam = state.memoryCat && state.memoryCat !== "all"
       ? `&category=${encodeURIComponent(state.memoryCat)}`
       : "";
-    const data = await apiFetch(`/api/memory?repo=${encodeURIComponent(repo)}${catParam}`);
+    const searchQ = $("memory-search-input")?.value.trim() || "";
+    const useSem = Boolean($("memory-semantic-toggle")?.checked);
+    const queryParam = searchQ
+      ? `&query=${encodeURIComponent(searchQ)}&semantic=${useSem ? "1" : "0"}`
+      : "";
+    const data = await apiFetch(`/api/memory?repo=${encodeURIComponent(repo)}${catParam}${queryParam}`);
     renderMemoryView(data);
+    if (searchQ && useSem) {
+      loadHealth(false);
+    }
   } catch (err) {
     showToast(`查询项目记忆失败：${err.message}`, "error");
   }
@@ -1965,13 +2076,69 @@ function renderLedger(data) {
   `;
 }
 
+function renderRouteStats(statsData) {
+  state.routeStatsData = statsData;
+  const pillsBox = $("ledger-route-summary-pills");
+  const wrap = $("ledger-route-wrap");
+  if (!pillsBox || !wrap) return;
+
+  const summary = statsData?.summary || { reliable_count: 0, preliminary_count: 0, insufficient_count: 0 };
+  pillsBox.innerHTML = `
+    <span class="tier-pill tier-reliable">高置信 (≥10)：${summary.reliable_count || 0}</span>
+    <span class="tier-pill tier-preliminary">初步参考 (3–9)：${summary.preliminary_count || 0}</span>
+    <span class="tier-pill tier-insufficient">样本不足 (&lt;3)：${summary.insufficient_count || 0}</span>
+  `;
+
+  const routes = statsData?.routes || [];
+  if (!routes.length) {
+    wrap.innerHTML = `<div class="empty-mini">尚无已揭晓对局的路由样本，请先完成盲评对局积累统计基线</div>`;
+    return;
+  }
+
+  const tierMeta = {
+    reliable: { label: "高置信 · 可优先路由", cls: "tier-reliable" },
+    preliminary: { label: "初步参考 · 建议继续盲评", cls: "tier-preliminary" },
+    insufficient: { label: "样本不足 (<3) · 不武断推荐", cls: "tier-insufficient" },
+  };
+
+  wrap.innerHTML = `
+    <div class="route-readiness-grid">
+      ${routes.map((r) => {
+        const tm = tierMeta[r.confidence_tier] || tierMeta.insufficient;
+        return `
+          <div class="route-item-card">
+            <div class="label-row">
+              <strong>${escapeHtml(r.model_name)}</strong>
+              <span class="tier-pill ${tm.cls}">${tm.label}</span>
+            </div>
+            <div class="run-meta-chips">
+              <span class="meta-tag">类别：${escapeHtml(r.task_category)}</span>
+              <span class="meta-tag">${escapeHtml(r.runner_type)}</span>
+              <span class="meta-tag">样本 n=${r.sample_count}</span>
+            </div>
+            <div class="label-row mono" style="font-size:11.5px;color:var(--text-secondary)">
+              <span>胜率 ${((r.win_rate || 0) * 100).toFixed(0)}%</span>
+              <span>一次通过 ${((r.first_pass_rate || 0) * 100).toFixed(0)}%</span>
+              <span>均耗 ${Math.round(r.avg_duration_ms || 0)} ms</span>
+            </div>
+          </div>
+        `;
+      }).join("")}
+    </div>
+  `;
+}
+
 async function loadLedgerSummary() {
   try {
     const q = state.ledgerCategory && state.ledgerCategory !== "all"
       ? `?category=${encodeURIComponent(state.ledgerCategory)}`
       : "";
-    const data = await apiFetch(`/api/ledger/summary${q}`);
+    const [data, statsData] = await Promise.all([
+      apiFetch(`/api/ledger/summary${q}`),
+      apiFetch(`/api/ledger/stats${q}`),
+    ]);
     renderLedger(data);
+    renderRouteStats(statsData);
   } catch (err) {
     showToast(`加载效能账本失败：${err.message}`, "error");
   }
@@ -2123,7 +2290,7 @@ function bindEvents() {
     });
   });
 
-  // 记忆库绑定
+  // 记忆库与语义搜索绑定
   $("mem-source-type").addEventListener("change", (ev) => {
     const val = ev.target.value;
     $("mem-commit-group").hidden = val !== "commit";
@@ -2132,6 +2299,26 @@ function bindEvents() {
     if (val !== "commit") refreshMemorySourceOptions();
   });
   $("btn-load-memory").addEventListener("click", () => loadMemoryFacts());
+  $("btn-search-memory").addEventListener("click", () => loadMemoryFacts());
+  $("memory-search-input").addEventListener("input", (ev) => {
+    $("btn-clear-memory-search").hidden = !ev.target.value;
+  });
+  $("memory-search-input").addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") {
+      ev.preventDefault();
+      loadMemoryFacts();
+    }
+  });
+  $("btn-clear-memory-search").addEventListener("click", () => {
+    $("memory-search-input").value = "";
+    $("btn-clear-memory-search").hidden = true;
+    loadMemoryFacts();
+  });
+  $("memory-semantic-toggle").addEventListener("change", () => {
+    if ($("memory-search-input").value.trim()) {
+      loadMemoryFacts();
+    }
+  });
   $("btn-copy-memory-md").addEventListener("click", () => {
     if (state.memoryData?.markdown) {
       copyText(state.memoryData.markdown, "已复制导出的项目记忆 Markdown");
@@ -2142,6 +2329,18 @@ function bindEvents() {
   $("memory-extract-form").addEventListener("submit", submitMemoryExtract);
 
   $("btn-refresh-ledger").addEventListener("click", () => loadLedgerSummary());
+
+  // 监听 macOS 系统深浅色外观切换（仅当主题偏好为 system 时实时跟随）
+  if (window.matchMedia) {
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    if (mq.addEventListener) {
+      mq.addEventListener("change", () => {
+        if (state.themePref === "system") {
+          applyThemePref("system", false);
+        }
+      });
+    }
+  }
 
   // 侧滑抽屉
   $("btn-close-artifact").addEventListener("click", closeArtifactDrawer);
@@ -2176,11 +2375,18 @@ function bindEvents() {
           state.sliceTargets = [...detail.query.targets];
           renderSliceTargetChips();
         }
+        if (detail.query) {
+          $("slice-include-memory").checked = Boolean(detail.query.include_memory);
+          $("slice-semantic-assist").checked = Boolean(detail.query.semantic_assist);
+          $("slice-query-hint").value = detail.query.query_hint || "";
+        }
         renderSliceView(detail);
         loadSliceHistory();
       } catch (err) {
         showToast(`读取历史切片失败：${err.message}`, "error");
       }
+    } else if (action === "set-theme") {
+      applyThemePref(target.dataset.themePref, true);
     } else if (action === "filter-slice-kind") {
       state.sliceSectionFilter = target.dataset.kind;
       state.slicePreviewMode = "sections";
@@ -2418,6 +2624,13 @@ function bindEvents() {
 }
 
 async function bootstrap() {
+  let initialPref = "light";
+  try {
+    initialPref = localStorage.getItem("alloy_theme_pref") || "light";
+  } catch {
+    initialPref = "light";
+  }
+  applyThemePref(initialPref, false);
   renderSliceTargetChips();
   applyComboPreset("sol_vs_carbon");
   applyPipelinePreset("ollama_auto");

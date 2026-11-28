@@ -283,6 +283,7 @@ def _collect_semantic_sections(
         })
 
     for rel, src in sorted(py_sources.items()):
+        _check_cancel()
         name = Path(rel).name
         if name.startswith("test_") or rel.endswith("_test.py"):
             continue
@@ -293,6 +294,7 @@ def _collect_semantic_sections(
             _add_candidate(cid, rel, signature(node), first_line(node), node.end_lineno)
 
     for rel, src in sorted(ml_sources.items()):
+        _check_cancel()
         if _is_test_file(rel, src.family):
             continue
         for scope, sym in src.defs.items():

@@ -552,3 +552,33 @@ Ran 101 tests in 34.889s
 
 OK
 ```
+
+## 2026-11-28 — v0.3 Apple iOS / iPadOS HIG 双主题重构、语义接口对接、安全与开源终审及 v0.3.0 封版（feat/v0.3-ios-studio → main）
+
+- **前置合龙与分支**：确认工作区干净后将 `feat/v0.3-semantic-hybrid`（`e811e0c`）通过 `--ff-only` 快进合入 `main`，并从 `main` 切出 `feat/v0.3-ios-studio`。
+- **HTTP API 对接（`alloy/server.py`）**：
+  - `GET /api/health` 升级至 `0.3.0`，补充 `semantic_search`（实时探测 `bge-m3:latest` 在线状态与 SQLite 增量向量缓存统计）；
+  - `POST /api/slice` 支持 `semantic_assist` 与有界 `query_hint`（≤ 1000 字符），返回标准化 `retrieval_meta`；
+  - `GET /api/memory` 支持 `query` 与 `semantic=1` 混合语义过滤并返回 `retrieval_meta` 与每条事实命中模式/余弦分；
+  - 新增 `GET /api/ledger/stats`（支持可选 `category`）映射 `Storage.route_stats()` 并输出三档置信度汇总；全部端点严格复用 `_verify_api_origin()`。
+- **Apple iOS / iPadOS HIG 双主题视觉重构（`web/`）**：
+  - 默认浅色通透毛玻璃主题（`#EEF1F7` 画布 + `rgba(255,255,255,0.88)` 毛玻璃卡片 + 发丝边框 + Apple System Tints）与 `html[data-theme="dark"]` 深空磨砂主题，顶栏集成「浅色 / 深色 / 自动」三态分段切换器并在 `<head>` 内联首屏零闪烁恢复脚本；
+  - 顶栏重构为单行 iOS Segmented Control（实测高度 `53px` 零折行），开关统一为标准 iOS 胶囊拨动开关，侧滑详情升级为大圆角 iOS Sheet 毛玻璃浮层；
+  - `highlight.js`、`diff.js`、`dag_svg.js` 与 `charts.js` 全量改由双主题 CSS 自定义变量驱动，浅色模式下代码与 Unified Diff 采用 Xcode Light 高对比清爽配色（绝无生硬黑块），深色模式下深邃通透；
+  - 完整融入切片器 `bge-m3` 混合召回/缓存命中胶囊条、记忆库 iOS 搜索栏与混合召回徽章、以及效能账本「模型路由统计准备度」卡片（`sample_count < 3` 明确标注 `样本不足 (<3) · 不武断推荐`）。
+- **跨模型安全与开源合规终审修复**：
+  1. `start.command`：新增 `ALLOY_PORT` `1..65535` 纯十进制整数校验防止环境变量 URL 污染，健康探测使用 `ProxyHandler({})` 强制直连回环防系统代理劫持；
+  2. `alloy/embeddings.py` & `alloy/runners/ollama_http.py`：`sanitize_for_embedding()` 先预截断至 `8000` 字符防超长输入正则阻塞，并为 `encode_vector` / `decode_vector` / `_validate_vector` 增加 `MAX_VECTOR_DIM = 8192` 边界保护；
+  3. `alloy/slicer.py` & `alloy/server.py`：补齐语义候选扫描的 `_check_cancel()` 取消检查，拦截超长（`> 1000`）或含 `\x00` 控制字符的 `query_hint` / `query`；
+  4. `.gitignore` & `README.md`：完善 `.DS_Store` / 日志 / 覆盖率忽略规则，净化快速开始示例路径，全仓 Git 跟踪文件扫描确认零密钥、零个人隐私路径与零临时数据残留。
+- **全量测试与浅/深双主题浏览器实测结果**：
+  - 在 `tests/test_server.py` 补齐 v0.3 语义切片、二次向量缓存 100% 命中、离线 `lexical_fallback` 降级、记忆语义检索、`/api/ledger/stats` 分层与 `start.command` 非法端口拦截集成测试，运行全量测试 **102 项 100% 通过**：
+
+```text
+$ PATH="/opt/homebrew/bin:$PATH" python3 -m unittest discover -s tests -v
+Ran 102 tests in 37.334s
+
+OK
+```
+
+  - 启动 `127.0.0.1:8788` 执行真实浏览器端到端验收：内置 `webview_browser` 因宿主 Electron 环境返回 `ISOLATED_WORLD_UNAVAILABLE` 受阻后，使用本机 Google Chrome（`--headless=new` + 原生 CDP，`1440×940 @2x`）与本机在线 `bge-m3:latest` 实测浅色模式五大视图与深色模式切换/刷新持久化，顶栏单行 `53px` 零挤压折行，生成 8 张高清双主题渲染截图经逐张视觉核验对比度优异，全程浏览器 Console 错误数为 `0`。
