@@ -175,3 +175,29 @@ Ran 59 tests in 13.700s
 
 OK
 ```
+
+## 2026-11-28 — Web 控制台对接异步多 Runner、跨模型安全终审与 v0.1.0 封版（feat/v0.1-release → main）
+
+- **任务目标**：将本地 HTTP API 与高质感 Web 控制台升级对接 `feat/auto-dispatch` 多 Runner 异步派发能力，执行全链路跨模型安全与脱敏复审，完成真机浏览器闭环验收并封版 `v0.1.0`。
+- **交叉安全审计发现与最小化修复**：
+  1. **全路由 DNS Rebinding 与跨站 CSRF 防护加固（`alloy/server.py`）**：原实现仅在传入 `slot_specs` 时校验 `Host` 与 `Origin`，使用传统 `models` 创建任务或触发空体 `POST .../collect` 仍可能被恶意网页跨站伪造。现升级为 `_verify_api_origin()` 覆盖全部 `/api/*` 路由，强制校验回环 `Host` 头及所有 `POST` 请求的同源 `Origin` / `Sec-Fetch-Site`。
+  2. **只读建议产物与错误响应盲评防泄漏（`alloy/server.py`、`alloy/storage.py`）**：新增 `GET /api/arena/runs/{id}/candidates/{slot}/artifact` 接口时，针对模型在建议正文中自报家门（如输出“我是 Qwen / Ollama”）的场景，未揭晓前强制经过 `_identity_pattern` 正则遮盖，并隐藏原始 `runner_stdout/stderr`；同时对未揭晓轮次的错误消息执行身份词擦除，隐去原始 `sqlite3.Error` / `OSError` 内部路径细节。
+  3. **受控目录符号链接与越界参数硬化（`alloy/models.py`、`codex_cli.py`、`handoff_pack.py`、`arena.py`）**：为 `handoffs/` 与 `patches/` 补齐与 `outputs/` 一致的符号链接重定向拦截；校验 `SlotSpec` 与 `CodexCliRunner` 模型名禁止控制字符（`\x00-\x1f`）与超长输入；`Arena.create` 显式拦截超出仓库根目录的绝对路径目标。
+  4. **后台 Dispatcher 停机回收与单槽异常隔离（`alloy/dispatcher.py`、`alloy/server.py`）**：新增 `stop_workers(db_path)` 跟踪并优雅终止 `serve` 进程派生的后台 `Dispatcher` 子进程及线程池；为 `_execute` 外层锁与 `future.result()` 增加异常隔离，防止单槽锁竞争异常中断另一并行槽位。
+- **HTTP API 与 Web 控制台升级**：
+  - `alloy/server.py`：完善 `POST /api/arena/runs` 的 `slot_specs` 严格校验与异步 `201` 返回；新增 `/status` 别名、`POST .../cancel` 与 `GET .../candidates/{slot}/artifact`。
+  - `web/`：升级双候选 Runner/模型/推理强度联动选择器与 5 组一键对决预设；实现仅在存在 `queued`/`executing` 槽位且页面可见时运行的 1.2s 单飞轻量轮询（完成后立即休眠归零）；新增流光脉冲进度条、单轮取消按钮、以及只读建议产物/揭晓后执行报告侧滑抽屉。
+- **全量测试与真机浏览器验收结果**：
+  - 运行 `python3 -m unittest discover -s tests -v`（新增 DNS Rebinding/CSRF、控制字符注入拦截、未揭晓产物脱敏与取消接口回归测试），**61 项测试全部通过**：
+
+```text
+Ran 61 tests in 14.907s
+
+OK
+```
+
+  - 启动 `127.0.0.1:8788`（配合本地零付费沙箱替身验证真实异步进程流转）并在内置浏览器完成端到端实测：
+    1. 顶栏单行完整展示 `Alloy v0.1`、`127.0.0.1` 与三类在线 Runner 状态，无截断折行；
+    2. 未揭晓状态下打开「预览生成建议（只读）」侧滑抽屉，模型自述中的 `Qwen`、`qwen3.5:9b`、`Ollama` 均被精准遮盖为 `〔已隐藏〕`；
+    3. 通过「⚔️ Codex Sol vs Astra（双自动）」预设提交任务后立即非阻塞返回 `后台派发执行中` 与 `实时追踪进度中` 脉冲徽章，无需手动刷新自动轮询进入 `待盲评裁决` 并自动停止轮询；
+    4. 盲选胜出槽位后揭晓真实模型与推理强度（`codex_cli · high`），查看揭晓后执行报告、导出 `.patch`、安全清理临时 Worktree 及 SVG 效能账本更新全部正常，全程浏览器 Console 错误数为 `0`。

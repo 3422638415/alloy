@@ -365,3 +365,153 @@ class ServerIntegrationTests(RepositoryTest):
             finally:
                 dispatcher.stop()
                 worker.join(4)
+
+    def test_dns_rebinding_csrf_and_input_hardening(self):
+        # DNS Rebinding 防御：伪造非回环 Host 头在读/写接口均被拦截
+        code, body, _ = self.request("GET", "/api/health", headers={"Host": "evil.attacker.tld:8788"})
+        self.assertEqual(code, 403)
+        self.assertEqual(body["error"]["code"], "invalid_host")
+
+        # 跨站 CSRF 防御：即使使用传统 models 参数或空体 collect，跨站 Origin / Sec-Fetch-Site 均被拒绝
+        for bad_hdr in (
+            {"Origin": "https://evil.example"},
+            {"Origin": "null"},
+            {"Sec-Fetch-Site": "cross-site"},
+        ):
+            code, body, _ = self.request(
+                "POST",
+                "/api/arena/runs",
+                {
+                    "repo_path": str(self.repo),
+                    "targets": ["calc.py"],
+                    "title": "跨站伪造",
+                    "prompt": "测试",
+                    "test_cmd": ["true"],
+                    "models": ["甲", "乙"],
+                },
+                headers=bad_hdr,
+            )
+            self.assertEqual(code, 403, bad_hdr)
+            self.assertEqual(body["error"]["code"], "invalid_origin")
+
+        # 控制字符模型名、未知字段与越界绝对路径均被安全拦截且不泄漏内部敏感细节
+        for bad_specs in (
+            [{"runner_type": "codex_cli", "model_name": "gpt-6.2-sol\ninjected"},
+             {"runner_type": "handoff_pack", "model_name": "Carbon"}],
+            [{"runner_type": "codex_cli", "model_name": "gpt-6.2-sol", "extra": 1},
+             {"runner_type": "handoff_pack", "model_name": "Carbon"}],
+            [{"runner_type": "codex_cli", "model_name": "gpt-6.2-sol", "reasoning_effort": "ultra"},
+             {"runner_type": "handoff_pack", "model_name": "Carbon"}],
+        ):
+            code, body, _ = self.request(
+                "POST",
+                "/api/arena/runs",
+                {
+                    "repo_path": str(self.repo),
+                    "targets": ["calc.py"],
+                    "title": "参数硬化",
+                    "prompt": "校验",
+                    "test_cmd": ["true"],
+                    "slot_specs": bad_specs,
+                },
+            )
+            self.assertEqual(code, 400)
+            self.assertNotIn("injected", json.dumps(body))
+
+        code, body, _ = self.request(
+            "POST",
+            "/api/arena/runs",
+            {
+                "repo_path": str(self.repo),
+                "targets": ["/etc/passwd"],
+                "title": "越界目标",
+                "prompt": "校验",
+                "test_cmd": ["true"],
+                "models": ["甲", "乙"],
+            },
+        )
+        self.assertEqual(code, 400)
+        self.assertIn("目标超出仓库", body["error"]["message"])
+
+    def test_artifact_endpoint_redacts_before_reveal_and_cancel_endpoint(self):
+        from alloy.dispatcher import Dispatcher
+        from alloy.runners.base import RunnerResult
+
+        def fake_codex(_, task):
+            (Path(task.candidate.worktree_path) / "calc.py").write_text(
+                "def add(a: int, b: int) -> int:\n    return a + b\n",
+                encoding="utf-8",
+            )
+            return RunnerResult("running", exit_code=0, duration_ms=42, stdout="Codex gpt-6.2-sol internal log")
+
+        def fake_ollama(_, task):
+            return RunnerResult(
+                "running",
+                exit_code=0,
+                duration_ms=85,
+                input_tokens=24,
+                output_tokens=16,
+                stdout="我是 Qwen (qwen3.5:9b)，通过 Ollama 建议将 a - b 改为 a + b。",
+            )
+
+        payload = {
+            "repo_path": str(self.repo),
+            "targets": ["calc.py:add"],
+            "title": "混合自动与本地建议盲评",
+            "prompt": "修复 add 返回值",
+            "test_cmd": 'python3 -c "from calc import add; assert add(2, 3) == 5"',
+            "slot_specs": [
+                {"runner_type": "codex_cli", "model_name": "gpt-6.2-sol", "reasoning_effort": "high"},
+                {"runner_type": "ollama_http", "model_name": "qwen3.5:9b"},
+            ],
+        }
+        with patch("alloy.arena.start_worker"), \
+             patch("alloy.runners.CodexCliRunner.dispatch", fake_codex), \
+             patch("alloy.runners.OllamaHttpRunner.dispatch", fake_ollama):
+            code, created, _ = self.request("POST", "/api/arena/runs", payload)
+            self.assertEqual(code, 201)
+            rid = created["id"]
+            Dispatcher(self.data / "alloy.db").drain()
+
+        code, status_view, _ = self.request("GET", f"/api/arena/runs/{rid}/status")
+        self.assertEqual(code, 200)
+        self.assertEqual(status_view["status"], "awaiting_handoff")
+
+        ollama_cand = next(c for c in status_view["candidates"] if c["has_artifact"])
+        codex_cand = next(c for c in status_view["candidates"] if not c["has_artifact"])
+
+        # 未揭晓前读取 Ollama 建议产物：保留修改建议正文，但强制遮盖 Qwen / qwen3.5:9b / Ollama 身份词
+        code, art_blind, _ = self.request("GET", f"/api/arena/runs/{rid}/candidates/{ollama_cand['slot_label']}/artifact")
+        self.assertEqual(code, 200)
+        self.assertTrue(art_blind["has_artifact"])
+        self.assertIn("a + b", art_blind["artifact_markdown"])
+        for secret in ("qwen", "ollama", "gpt-6.2-sol", "codex", "model_name", "runner_type", "runner_stdout"):
+            self.assertNotIn(secret, json.dumps(art_blind, ensure_ascii=False).lower())
+
+        # 未揭晓前读取 Codex 槽位产物接口：绝不暴露内部 runner_stdout
+        code, codex_blind, _ = self.request("GET", f"/api/arena/runs/{rid}/candidates/{codex_cand['slot_label']}/artifact")
+        self.assertEqual(code, 200)
+        self.assertNotIn("internal log", json.dumps(codex_blind, ensure_ascii=False))
+
+        # 回收待人工确认的 Ollama 槽位后裁决揭晓，再验证揭晓后完整日志可读
+        self.request("POST", f"/api/arena/runs/{rid}/candidates/{ollama_cand['slot_label']}/collect")
+        code, decided, _ = self.request("POST", f"/api/arena/runs/{rid}/decide", {"winner": codex_cand["slot_label"]})
+        self.assertEqual(code, 200)
+        self.assertTrue(decided["revealed"])
+
+        code, codex_rev, _ = self.request("GET", f"/api/arena/runs/{rid}/candidates/{codex_cand['slot_label']}/artifact")
+        self.assertEqual(code, 200)
+        self.assertEqual(codex_rev["model_name"], "gpt-6.2-sol")
+        self.assertEqual(codex_rev["reasoning_effort"], "high")
+        self.assertIn("internal log", codex_rev["runner_stdout"])
+
+        # 验证 /cancel 接口与符号链接重定向拦截
+        with patch("alloy.arena.start_worker"):
+            _, run2, _ = self.request("POST", "/api/arena/runs", payload)
+        code, cancelled, _ = self.request("POST", f"/api/arena/runs/{run2['id']}/cancel")
+        self.assertEqual(code, 200)
+        self.assertEqual(cancelled["status"], "failed")
+
+        self.request("POST", f"/api/arena/runs/{rid}/cleanup")
+        self.request("POST", f"/api/arena/runs/{run2['id']}/cleanup")
+

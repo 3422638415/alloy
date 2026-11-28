@@ -81,6 +81,10 @@ class SlotSpec(JsonModel):
             raise ValueError("不支持的槽位运行器")
         if not isinstance(self.model_name, str) or not self.model_name.strip():
             raise ValueError("候选模型名称不能为空")
+        cleaned = self.model_name.strip()
+        if len(cleaned) > 128 or any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+            raise ValueError("候选模型名称包含非法控制字符或超出长度限制")
+        object.__setattr__(self, "model_name", cleaned)
         if self.reasoning_effort is not None and self.reasoning_effort not in EFFORTS:
             raise ValueError("不支持的推理强度")
 

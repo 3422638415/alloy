@@ -1,4 +1,4 @@
-// Alloy Studio 主控逻辑（零外部依赖 ES6 模块，严格遵守盲评脱敏规范）
+// Alloy Studio 主控逻辑（零外部依赖 ES6 模块，支持多 Runner 异步派发、按需轻量轮询与盲评全链路脱敏）
 
 import {
   KIND_META,
@@ -8,6 +8,31 @@ import {
 } from "./modules/highlight.js";
 import { parseUnifiedDiff, renderUnifiedDiff } from "./modules/diff.js";
 import { renderEfficiencySvg, renderRateComparisonSvg } from "./modules/charts.js";
+
+const POLL_INTERVAL_MS = 1200;
+
+const COMBO_PRESETS = {
+  sol_vs_carbon: [
+    { runner_type: "codex_cli", model_name: "gpt-6.2-sol", reasoning_effort: "medium" },
+    { runner_type: "handoff_pack", model_name: "Gemini 4 Carbon", reasoning_effort: "" },
+  ],
+  sol_vs_astra: [
+    { runner_type: "codex_cli", model_name: "gpt-6.2-sol", reasoning_effort: "high" },
+    { runner_type: "codex_cli", model_name: "gpt-6.2-astra", reasoning_effort: "high" },
+  ],
+  sol_vs_qwen: [
+    { runner_type: "codex_cli", model_name: "gpt-6.2-sol", reasoning_effort: "medium" },
+    { runner_type: "ollama_http", model_name: "qwen3.5:9b", reasoning_effort: "" },
+  ],
+  carbon_vs_qwen: [
+    { runner_type: "handoff_pack", model_name: "Gemini 4 Carbon", reasoning_effort: "" },
+    { runner_type: "ollama_http", model_name: "qwen3.5:9b", reasoning_effort: "" },
+  ],
+  dual_handoff: [
+    { runner_type: "handoff_pack", model_name: "Gemini 4 Carbon", reasoning_effort: "" },
+    { runner_type: "handoff_pack", model_name: "gpt-6.2-sol", reasoning_effort: "" },
+  ],
+};
 
 const state = {
   activeView: "slicer",
@@ -20,7 +45,11 @@ const state = {
   runs: [],
   activeRunId: null,
   activeRun: null,
+  prevSlotStates: {},
   selectedVerdict: "slot_a",
+  pollTimer: null,
+  pollInFlight: false,
+  activeArtifactText: "",
   ledgerCategory: "all",
   ledgerData: null,
 };
@@ -81,7 +110,54 @@ async function copyText(text, successMsg = "已复制到剪贴板") {
   }
 }
 
-/* ==================== 视图导航 ==================== */
+/* ==================== 视图切换与轻量按需轮询调度 ==================== */
+
+function stopArenaPolling() {
+  if (state.pollTimer !== null) {
+    window.clearTimeout(state.pollTimer);
+    state.pollTimer = null;
+  }
+}
+
+function hasInFlightCandidates(run) {
+  if (!run) return false;
+  if (run.status === "running" || run.status === "cancelling") return true;
+  return (run.candidates || []).some((c) => c.status === "queued" || c.status === "executing");
+}
+
+function syncArenaPolling() {
+  stopArenaPolling();
+  if (
+    state.activeView !== "arena" ||
+    document.visibilityState !== "visible" ||
+    !state.activeRunId ||
+    !hasInFlightCandidates(state.activeRun)
+  ) {
+    return;
+  }
+  state.pollTimer = window.setTimeout(async () => {
+    state.pollTimer = null;
+    if (state.pollInFlight || !state.activeRunId || state.activeView !== "arena") {
+      syncArenaPolling();
+      return;
+    }
+    state.pollInFlight = true;
+    try {
+      const fresh = await apiFetch(`/api/arena/runs/${encodeURIComponent(state.activeRunId)}`);
+      const wasRunning = hasInFlightCandidates(state.activeRun);
+      state.activeRun = fresh;
+      renderActiveArenaRun({ preserveScroll: true });
+      if (wasRunning && !hasInFlightCandidates(fresh)) {
+        await loadArenaRuns({ reloadDetail: false });
+      }
+    } catch {
+      // 静默跳过单次瞬时网络抖动，由下轮或手动刷新恢复
+    } finally {
+      state.pollInFlight = false;
+      syncArenaPolling();
+    }
+  }, POLL_INTERVAL_MS);
+}
 
 function switchView(viewName) {
   state.activeView = viewName;
@@ -92,17 +168,22 @@ function switchView(viewName) {
   });
   ["slicer", "arena", "ledger"].forEach((v) => {
     const panel = $(`view-${v}`);
-    if (panel) panel.hidden = v !== viewName;
-    if (panel) panel.classList.toggle("active", v === viewName);
+    if (panel) {
+      panel.hidden = v !== viewName;
+      panel.classList.toggle("active", v === viewName);
+    }
   });
   if (viewName === "arena") {
     loadArenaRuns();
-  } else if (viewName === "ledger") {
-    loadLedgerSummary();
+  } else {
+    stopArenaPolling();
+    if (viewName === "ledger") {
+      loadLedgerSummary();
+    }
   }
 }
 
-/* ==================== 顶部本机健康探测 ==================== */
+/* ==================== 顶部本机健康探测与候选表单联动 ==================== */
 
 function updateRunnerPill(pillId, metaId, info, formatter) {
   const pill = $(pillId);
@@ -116,22 +197,121 @@ function updateRunnerPill(pillId, metaId, info, formatter) {
   pill.title = summary.tooltip;
 }
 
-function renderModelPresets() {
-  const candidates = ["Gemini 4 Carbon", "gpt-6.2-sol", "gpt-6.2-astra"];
-  const ollamaModels = state.health?.runners?.ollama_http?.models || [];
-  for (const m of ollamaModels) {
-    if (!m.startsWith("bge-") && !candidates.includes(m)) {
-      candidates.push(m);
+function getRunnerModels(runnerType) {
+  const runners = state.health?.runners || {};
+  if (runnerType === "codex_cli") {
+    return runners.codex_cli?.models?.length
+      ? [...runners.codex_cli.models]
+      : ["gpt-6.2-sol", "gpt-6.2-astra"];
+  }
+  if (runnerType === "ollama_http") {
+    const probed = (runners.ollama_http?.models || []).filter((m) => !m.startsWith("bge-"));
+    return probed.length ? probed : ["qwen3.5:9b"];
+  }
+  const handoffModels = ["Gemini 4 Carbon", "gpt-6.2-sol", "gpt-6.2-astra"];
+  for (const m of runners.ollama_http?.models || []) {
+    if (!m.startsWith("bge-") && !handoffModels.includes(m)) {
+      handoffModels.push(m);
     }
   }
-  for (const id of ["model-presets-1", "model-presets-2"]) {
-    const box = $(id);
-    if (!box) continue;
-    const inputId = box.dataset.fillInput;
-    box.innerHTML = candidates.map(
-      (name) => `<button type="button" class="preset-chip" data-action="fill-model" data-input="${escapeHtml(inputId)}" data-value="${escapeHtml(name)}">${escapeHtml(name)}</button>`
-    ).join("");
+  return handoffModels;
+}
+
+function syncSlotSpecControls(index, preferredModel = null, preferredEffort = null) {
+  const runnerSel = $(`spec-runner-${index}`);
+  const modelSel = $(`spec-model-select-${index}`);
+  const customInp = $(`spec-model-custom-${index}`);
+  const effortSel = $(`spec-effort-${index}`);
+  const availTag = $(`spec-avail-${index}`);
+  if (!runnerSel || !modelSel || !customInp || !effortSel) return;
+
+  const rType = runnerSel.value;
+  const rInfo = state.health?.runners?.[rType];
+  if (availTag) {
+    const online = rType === "handoff_pack" ? true : Boolean(rInfo?.available);
+    availTag.classList.toggle("offline", !online);
+    availTag.textContent = rType === "handoff_pack"
+      ? "零 Key 就绪"
+      : online
+        ? "本机已就绪"
+        : "当前离线";
   }
+
+  const models = getRunnerModels(rType);
+  const currentVal = preferredModel !== null ? preferredModel : modelSel.value;
+  modelSel.innerHTML = [
+    ...models.map((m) => `<option value="${escapeHtml(m)}">${escapeHtml(m)}</option>`),
+    `<option value="__custom__">自定义模型名称…</option>`,
+  ].join("");
+
+  if (currentVal && models.includes(currentVal)) {
+    modelSel.value = currentVal;
+    customInp.hidden = true;
+  } else if (currentVal && currentVal !== "__custom__") {
+    modelSel.value = "__custom__";
+    customInp.value = currentVal;
+    customInp.hidden = false;
+  } else {
+    modelSel.value = models[0] || "__custom__";
+    customInp.hidden = modelSel.value !== "__custom__";
+  }
+
+  if (rType === "ollama_http") {
+    effortSel.innerHTML = `<option value="">模型默认推理</option>`;
+    effortSel.disabled = true;
+  } else if (rType === "codex_cli") {
+    effortSel.disabled = false;
+    effortSel.innerHTML = `
+      <option value="low">low · 轻量快速</option>
+      <option value="medium">medium · 均衡推荐</option>
+      <option value="high">high · 深度推理</option>
+      <option value="xhigh">xhigh · 极限攻坚</option>
+    `;
+    effortSel.value = preferredEffort || "medium";
+  } else {
+    effortSel.disabled = false;
+    effortSel.innerHTML = `
+      <option value="">默认（不指定）</option>
+      <option value="low">low · 轻量快速</option>
+      <option value="medium">medium · 均衡推荐</option>
+      <option value="high">high · 深度推理</option>
+      <option value="xhigh">xhigh · 极限攻坚</option>
+    `;
+    effortSel.value = preferredEffort ?? "";
+  }
+}
+
+function applyComboPreset(presetKey) {
+  const pair = COMBO_PRESETS[presetKey];
+  if (!pair) return;
+  document.querySelectorAll("[data-action='apply-combo-preset']").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.preset === presetKey);
+  });
+  pair.forEach((spec, idx) => {
+    const n = idx + 1;
+    const runnerSel = $(`spec-runner-${n}`);
+    if (runnerSel) {
+      runnerSel.value = spec.runner_type;
+      syncSlotSpecControls(n, spec.model_name, spec.reasoning_effort);
+    }
+  });
+}
+
+function readSlotSpecFromForm(index) {
+  const runnerType = $(`spec-runner-${index}`).value;
+  const modelSelVal = $(`spec-model-select-${index}`).value;
+  const modelName = modelSelVal === "__custom__"
+    ? $(`spec-model-custom-${index}`).value.trim()
+    : modelSelVal.trim();
+  const effortVal = $(`spec-effort-${index}`).value.trim();
+  const spec = {
+    runner_type: runnerType,
+    model_name: modelName,
+  };
+  if (effortVal && runnerType !== "ollama_http") {
+    spec.reasoning_effort = effortVal;
+  }
+  return spec;
 }
 
 async function loadHealth(force = false) {
@@ -165,7 +345,8 @@ async function loadHealth(force = false) {
       tooltip: `Antigravity / Carbon 交接目录：${info?.handoff_dir || ""}`,
     }));
 
-    renderModelPresets();
+    syncSlotSpecControls(1, $(`spec-model-select-1`)?.value || "gpt-6.2-sol", $(`spec-effort-1`)?.value || "medium");
+    syncSlotSpecControls(2, $(`spec-model-select-2`)?.value || "Gemini 4 Carbon", $(`spec-effort-2`)?.value || "");
   } catch (err) {
     showToast(`健康检查失败：${err.message}`, "error");
   }
@@ -274,7 +455,6 @@ function renderSliceView(slice) {
   const slicedWidth = fullTok > 0 ? Math.min(100, Math.max(3, (slicedTok / fullTok) * 100)) : 0;
   $("bar-sliced-fill").style.width = `${slicedWidth.toFixed(1)}%`;
 
-  // 文件与依赖类型筛选芯片
   const sections = slice.sections || [];
   const kindCounts = {};
   sections.forEach((s) => {
@@ -413,12 +593,24 @@ async function submitSlice(ev) {
 /* ==================== 视图 2：多模型同题盲评竞技场 ==================== */
 
 const RUN_STATE_LABELS = {
-  created: { text: "初始化中", cls: "state-awaiting" },
-  running: { text: "执行中", cls: "state-awaiting" },
+  created: { text: "初始化中", cls: "state-running" },
+  running: { text: "后台派发执行中", cls: "state-running" },
+  cancelling: { text: "正在停止任务", cls: "state-awaiting" },
   awaiting_handoff: { text: "待交接回收", cls: "state-awaiting" },
+  failed: { text: "含失败槽位 · 可裁决", cls: "state-failed" },
   evaluated: { text: "待盲评裁决", cls: "state-evaluated" },
   decided: { text: "已揭晓定胜", cls: "state-decided" },
   cleaned: { text: "已清理归档", cls: "state-cleaned" },
+};
+
+const SLOT_STATUS_BADGES = {
+  queued: { text: "排队等待执行", cls: "pulse-pill", pulse: true },
+  executing: { text: "自动执行与验收中…", cls: "pulse-pill", pulse: true },
+  awaiting_handoff: { text: "待应用改动并回收", cls: "state-badge state-awaiting", pulse: false },
+  evaluated: { text: "已完成验收", cls: "state-badge state-evaluated", pulse: false },
+  failed: { text: "执行未完成", cls: "state-badge state-failed", pulse: false },
+  decided: { text: "已裁决锁定", cls: "state-badge state-decided", pulse: false },
+  cleaned: { text: "已清理归档", cls: "state-badge state-cleaned", pulse: false },
 };
 
 function renderArenaRunsPills() {
@@ -439,40 +631,90 @@ function renderArenaRunsPills() {
   }).join("");
 }
 
-function renderSlotColumn(run, cand) {
+function ensureValidVerdictSelection(run) {
+  if (!run || run.revealed) return;
+  const cands = Object.fromEntries((run.candidates || []).map((c) => [c.slot_label, c]));
+  if (state.selectedVerdict === "slot_a" && cands.slot_a?.status !== "evaluated") {
+    state.selectedVerdict = cands.slot_b?.status === "evaluated" ? "slot_b" : "discard";
+  } else if (state.selectedVerdict === "slot_b" && cands.slot_b?.status !== "evaluated") {
+    state.selectedVerdict = cands.slot_a?.status === "evaluated" ? "slot_a" : "discard";
+  }
+}
+
+function renderSlotColumn(run, cand, justEvaluated = false) {
   const isSlotA = cand.slot_label === "slot_a";
   const slotTitle = isSlotA ? "Slot A" : "Slot B";
   const slotChar = isSlotA ? "A" : "B";
   const isWinner = run.revealed && run.winner_slot === cand.slot_label;
+  const slotSt = SLOT_STATUS_BADGES[cand.status] || { text: cand.status, cls: "state-badge state-cleaned", pulse: false };
 
-  // 严格盲评保护：仅在 run.revealed === true 时渲染真实模型身份
+  // 严格盲评保护：仅在 run.revealed === true 时渲染真实模型身份与 Runner 类型
+  const effortSuffix = run.revealed && cand.reasoning_effort ? ` · ${cand.reasoning_effort}` : "";
   const identityBadge = run.revealed
     ? `<span class="revealed-model-pill">
          ${isWinner ? "★ 胜出 · " : ""}${escapeHtml(cand.model_name || "未知模型")}
-         <small style="opacity:0.78">(${escapeHtml(cand.runner_type || "-")})</small>
+         <small style="opacity:0.78">(${escapeHtml(cand.runner_type || "-")}${escapeHtml(effortSuffix)})</small>
        </span>`
     : `<span class="blind-mask-pill">
          <svg width="12" height="12" viewBox="0 0 16 16" fill="none"><rect x="3" y="7" width="10" height="7" rx="1.8" stroke="currentColor" stroke-width="1.4"/><path d="M5.2 7V5a2.8 2.8 0 015.6 0v2" stroke="currentColor" stroke-width="1.4"/></svg>
          身份盲评加密中
        </span>`;
 
+  const statusPillHtml = `<span class="${slotSt.cls}">${slotSt.pulse ? '<span class="pulse-dot"></span>' : ""}${escapeHtml(slotSt.text)}</span>`;
+
   const hasExit = cand.test_exit_code !== null && cand.test_exit_code !== undefined;
-  const exitCls = !hasExit ? "exit-pending" : cand.test_exit_code === 0 ? "exit-pass" : "exit-fail";
+  const exitCls = !hasExit
+    ? (cand.status === "failed" ? "exit-fail" : "exit-pending")
+    : cand.test_exit_code === 0
+      ? "exit-pass"
+      : "exit-fail";
   const exitText = !hasExit
-    ? "待验收"
+    ? (cand.status === "failed" ? "执行未完成" : (slotSt.pulse ? "运行中…" : "待验收"))
     : cand.test_exit_code === 0
       ? "通过 (Exit 0)"
       : `失败 (Exit ${cand.test_exit_code})`;
 
   const diffParsed = parseUnifiedDiff(cand.diff_patch || "");
-  const firstPassText = cand.first_pass_ok === null || cand.first_pass_ok === undefined
-    ? "—"
-    : cand.first_pass_ok
-      ? `首轮通过${cand.retries ? ` (重试 ${cand.retries})` : ""}`
-      : `首轮未过 (重试 ${cand.retries || 0})`;
+  const hasDuration = hasExit || (cand.runner_duration_ms !== null && cand.runner_duration_ms !== undefined);
+  const durationStr = hasDuration ? `${cand.duration_ms || cand.runner_duration_ms || 0} ms` : "—";
 
-  const canCollect = run.status === "awaiting_handoff" || run.status === "evaluated";
-  const handoffHtml = (cand.pack_path || canCollect) ? `
+  const hasTokens = cand.input_tokens !== null && cand.input_tokens !== undefined;
+  const thirdLabel = hasTokens ? "实测 Token" : "首轮表现";
+  const thirdVal = hasTokens
+    ? `${Number(cand.input_tokens || 0) + Number(cand.output_tokens || 0)} tok`
+    : cand.first_pass_ok === null || cand.first_pass_ok === undefined
+      ? "—"
+      : cand.first_pass_ok
+        ? `首轮通过${cand.retries ? ` (重试 ${cand.retries})` : ""}`
+        : `首轮未过 (重试 ${cand.retries || 0})`;
+
+  const isInFlight = cand.status === "queued" || cand.status === "executing";
+  const canManualCollect = !isInFlight &&
+    (cand.status === "awaiting_handoff" || cand.status === "evaluated") &&
+    !["decided", "cleaned", "cancelling"].includes(run.status);
+
+  const liveProgressHtml = isInFlight ? `
+    <div class="slot-live-banner">
+      <div class="label-row">
+        <span class="muted-hint">${cand.status === "queued" ? "已进入持久调度队列，等待执行线程领取…" : "正在隔离 Worktree 内调用候选并自动执行验收…"}</span>
+        <span class="mono muted-hint">自动同步中</span>
+      </div>
+      <div class="shimmer-bar"></div>
+    </div>
+  ` : "";
+
+  const errorBannerHtml = cand.status === "failed" && cand.error_message ? `
+    <div class="slot-error-banner">
+      诊断状态：${escapeHtml(cand.error_message)}
+    </div>
+  ` : "";
+
+  const showArtifactBtn = Boolean(cand.has_artifact) || Boolean(run.revealed);
+  const artifactBtnLabel = cand.has_artifact
+    ? "预览生成建议（只读）"
+    : "查看执行报告";
+
+  const actionZoneHtml = (!isInFlight && (cand.pack_path || cand.has_artifact || canManualCollect || showArtifactBtn)) ? `
     <div class="handoff-bar">
       ${cand.pack_path ? `
       <div class="handoff-path-row">
@@ -480,32 +722,47 @@ function renderSlotColumn(run, cand) {
         <span class="path-code" title="${escapeHtml(cand.pack_path)}">${escapeHtml(cand.pack_path)}</span>
         <button type="button" class="btn btn-ghost btn-xs" data-action="copy-text" data-copy="${escapeHtml(cand.pack_path)}" data-msg="已复制交接任务包路径">一键复制任务包路径</button>
       </div>` : ""}
+      ${cand.artifact_path ? `
+      <div class="handoff-path-row">
+        <span class="muted-hint">建议包：</span>
+        <span class="path-code" title="${escapeHtml(cand.artifact_path)}">${escapeHtml(cand.artifact_path)}</span>
+        <button type="button" class="btn btn-ghost btn-xs" data-action="copy-text" data-copy="${escapeHtml(cand.artifact_path)}" data-msg="已复制建议 Markdown 路径">复制建议路径</button>
+      </div>` : ""}
       <div class="handoff-actions">
-        <button type="button" class="btn btn-ghost btn-xs" data-action="copy-text" data-copy="${escapeHtml(cand.worktree_path)}" data-msg="已复制候选隔离工作区路径">
-          复制 Worktree 路径
-        </button>
-        ${canCollect ? `
+        <div class="toolbar-actions">
+          <button type="button" class="btn btn-ghost btn-xs" data-action="copy-text" data-copy="${escapeHtml(cand.worktree_path)}" data-msg="已复制候选隔离工作区路径">
+            复制 Worktree 路径
+          </button>
+          ${showArtifactBtn ? `
+          <button type="button" class="btn btn-secondary btn-xs" data-action="open-artifact-drawer" data-run-id="${escapeHtml(run.id)}" data-slot="${escapeHtml(cand.slot_label)}">
+            ${artifactBtnLabel}
+          </button>` : ""}
+        </div>
+        ${canManualCollect ? `
         <button type="button" class="btn btn-secondary btn-sm" data-action="collect-slot" data-run-id="${escapeHtml(run.id)}" data-slot="${escapeHtml(cand.slot_label)}">
           一键点击回收改动并验收
-        </button>` : `<span class="muted-hint">工作区状态：${escapeHtml(run.status === "cleaned" ? "已清理释放" : "已锁定归档")}</span>`}
+        </button>` : `<span class="muted-hint">${escapeHtml(cand.execution_summary || "")}</span>`}
       </div>
     </div>
   ` : "";
 
   const testOutputSection = hasExit ? `
     <details class="test-output-details" ${cand.test_exit_code !== 0 ? "open" : ""}>
-      <summary>验收命令输出摘要（${cand.duration_ms || 0} ms）</summary>
+      <summary>验收命令输出摘要（验收耗时 ${cand.test_duration_ms ?? cand.duration_ms ?? 0} ms）</summary>
       <pre class="test-output-pre mono">${escapeHtml(cand.test_output || "（无标准输出）")}</pre>
     </details>
   ` : "";
 
   return `
-    <article class="panel slot-card ${isSlotA ? "slot-a" : "slot-b"} ${isWinner ? "winner-card" : ""}">
+    <article class="panel slot-card ${isSlotA ? "slot-a" : "slot-b"} ${isWinner ? "winner-card" : ""} ${justEvaluated ? "diff-just-ready" : ""}">
       <div class="slot-head">
         <div class="slot-identity">
           <div class="slot-emblem">${slotChar}</div>
           <div>
-            <div class="slot-title">${slotTitle}</div>
+            <div class="run-title-line">
+              <span class="slot-title">${slotTitle}</span>
+              ${statusPillHtml}
+            </div>
             <div class="muted-hint mono">${escapeHtml(cand.branch_name || "")}</div>
           </div>
         </div>
@@ -518,8 +775,8 @@ function renderSlotColumn(run, cand) {
           <span class="mini-metric-val ${exitCls}">${exitText}</span>
         </div>
         <div class="mini-metric">
-          <span class="mini-metric-label">执行耗时</span>
-          <span class="mini-metric-val">${hasExit ? `${cand.duration_ms} ms` : "—"}</span>
+          <span class="mini-metric-label">总计耗时</span>
+          <span class="mini-metric-val">${escapeHtml(durationStr)}</span>
         </div>
         <div class="mini-metric">
           <span class="mini-metric-label">代码变更</span>
@@ -528,12 +785,14 @@ function renderSlotColumn(run, cand) {
           </span>
         </div>
         <div class="mini-metric">
-          <span class="mini-metric-label">首轮表现</span>
-          <span class="mini-metric-val">${escapeHtml(firstPassText)}</span>
+          <span class="mini-metric-label">${escapeHtml(thirdLabel)}</span>
+          <span class="mini-metric-val">${escapeHtml(thirdVal)}</span>
         </div>
       </div>
 
-      ${handoffHtml}
+      ${liveProgressHtml}
+      ${errorBannerHtml}
+      ${actionZoneHtml}
       ${testOutputSection}
 
       <div class="slot-diff-stage">
@@ -569,7 +828,7 @@ function renderCeremonyDock(run) {
           </div>
           <div class="verdict-options">
             ${hasPatch ? `
-              <a class="btn btn-emerald btn-sm" href="/api/arena/runs/${ encodeURIComponent(run.id) }/patch" download>导出下载 .patch</a>
+              <a class="btn btn-emerald btn-sm" href="/api/arena/runs/${encodeURIComponent(run.id)}/patch" download>导出下载 .patch</a>
               ${run.patch_path ? `<button type="button" class="btn btn-secondary btn-sm" data-action="copy-text" data-copy="${escapeHtml(run.patch_path)}" data-msg="已复制胜者 Patch 本地路径">复制 Patch 路径</button>` : ""}
             ` : ""}
             <button type="button" class="btn ${isCleaned ? "btn-ghost" : "btn-danger-soft"} btn-sm" data-action="cleanup-run" data-run-id="${escapeHtml(run.id)}" ${isCleaned ? "disabled" : ""}>
@@ -581,28 +840,38 @@ function renderCeremonyDock(run) {
     `;
   }
 
-  if (run.status !== "evaluated") {
+  if (run.status !== "evaluated" && run.status !== "failed") {
+    const isRunning = run.status === "running";
     return `
       <div class="panel ceremony-dock">
         <div class="ceremony-inner">
           <div>
-            <div class="eyebrow">STEP 2 · 等待双槽改动回收</div>
-            <h3 class="panel-title">请先对 Slot A 与 Slot B 分别点击「一键点击回收改动并验收」，完成后解锁盲评揭晓</h3>
-            <p class="panel-desc">回收时将在隔离 Worktree 内自动执行统一验收命令并采集 Unified Diff。</p>
+            <div class="eyebrow">${isRunning ? "STEP 2 · 后台自动调度与验收执行中" : "STEP 2 · 等待候选改动回收"}</div>
+            <h3 class="panel-title">${isRunning ? "自动槽位正在后台独立进程中执行，完成后将自动亮起 Unified Diff 并解锁盲选" : "请对待回收槽位应用改动后点击「一键点击回收改动并验收」，完成后解锁盲评揭晓"}</h3>
+            <p class="panel-desc">无运行中自动槽位时轮询自动休眠，保持无风扇 Mac 零额外能耗。</p>
           </div>
-          <button type="button" class="btn btn-danger-soft btn-sm" data-action="cleanup-run" data-run-id="${escapeHtml(run.id)}" ${run.status === "cleaned" ? "disabled" : ""}>
-            ${run.status === "cleaned" ? "工作区已清理" : "中止并清理临时 Worktree"}
-          </button>
+          <div class="verdict-options">
+            ${isRunning ? `
+              <button type="button" class="btn btn-secondary btn-sm" data-action="cancel-run" data-run-id="${escapeHtml(run.id)}">
+                停止自动执行（保留工作区）
+              </button>
+            ` : ""}
+            <button type="button" class="btn btn-danger-soft btn-sm" data-action="cleanup-run" data-run-id="${escapeHtml(run.id)}" ${run.status === "cleaned" ? "disabled" : ""}>
+              ${run.status === "cleaned" ? "工作区已清理" : "中止并清理临时 Worktree"}
+            </button>
+          </div>
         </div>
       </div>
     `;
   }
 
+  ensureValidVerdictSelection(run);
+  const candBySlot = Object.fromEntries((run.candidates || []).map((c) => [c.slot_label, c]));
   const choices = [
-    { key: "slot_a", label: "盲选 Slot A 胜出" },
-    { key: "slot_b", label: "盲选 Slot B 胜出" },
-    { key: "tie", label: "判定平局 (Tie)" },
-    { key: "discard", label: "均不采纳 (Discard)" },
+    { key: "slot_a", label: "盲选 Slot A 胜出", disabled: candBySlot.slot_a?.status !== "evaluated" },
+    { key: "slot_b", label: "盲选 Slot B 胜出", disabled: candBySlot.slot_b?.status !== "evaluated" },
+    { key: "tie", label: "判定平局 (Tie)", disabled: false },
+    { key: "discard", label: "均不采纳 (Discard)", disabled: false },
   ];
 
   return `
@@ -610,12 +879,13 @@ function renderCeremonyDock(run) {
       <div class="ceremony-inner">
         <div>
           <div class="eyebrow">STEP 3 · 盲评裁决仪式</div>
-          <h3 class="panel-title">双槽已完成统一验收，请仅凭测试结果与 Diff 质量盲选胜者</h3>
-          <p class="panel-desc">提交裁决后将原子写入 SQLite 效能账本、揭晓真实模型归属并自动导出胜者 <code>.patch</code>。</p>
+          <h3 class="panel-title">候选轮次已结束，请仅凭测试结果与 Unified Diff 质量做出盲选裁决</h3>
+          <p class="panel-desc">提交裁决后将原子写入 SQLite 效能账本、揭晓真实模型归属并导出胜者 <code>.patch</code>。</p>
         </div>
         <div class="verdict-options">
           ${choices.map((c) => `
-            <button type="button" class="verdict-choice ${state.selectedVerdict === c.key ? "selected" : ""}" data-action="pick-verdict" data-verdict="${c.key}">
+            <button type="button" class="verdict-choice ${state.selectedVerdict === c.key ? "selected" : ""}"
+              data-action="pick-verdict" data-verdict="${c.key}" ${c.disabled ? 'disabled title="该槽位未完成有效验收，不可选为胜者"' : ""}>
               ${c.label}
             </button>
           `).join("")}
@@ -628,7 +898,24 @@ function renderCeremonyDock(run) {
   `;
 }
 
-function renderActiveArenaRun() {
+function captureCollapsedDiffFiles() {
+  const keys = new Set();
+  document.querySelectorAll(".diff-file.collapsed").forEach((el) => {
+    keys.add(`${el.dataset.diffScope}::${el.dataset.fileIndex}`);
+  });
+  return keys;
+}
+
+function restoreCollapsedDiffFiles(keys) {
+  if (!keys || !keys.size) return;
+  document.querySelectorAll(".diff-file").forEach((el) => {
+    if (keys.has(`${el.dataset.diffScope}::${el.dataset.fileIndex}`)) {
+      el.classList.add("collapsed");
+    }
+  });
+}
+
+function renderActiveArenaRun(opts = {}) {
   const wrap = $("arena-active-container");
   const run = state.activeRun;
   if (!run) {
@@ -638,14 +925,16 @@ function renderActiveArenaRun() {
           <svg width="30" height="30" viewBox="0 0 24 24" fill="none"><path d="M12 3v18M4 7h6v10H4zM14 7h6v10h-6z" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
         </div>
         <h4>尚无进行中的盲评对局</h4>
-        <p>点击右上角「新建同题盲评任务」，在双槽隔离 Git Worktree 中发起零偏见同题竞技。</p>
+        <p>点击右上角「新建同题盲评任务」，支持一键发起 Codex 自动执行、Ollama 本地建议或 Carbon 桌面交接对决。</p>
       </div>
     `;
     return;
   }
 
+  const collapsedSet = opts.preserveScroll ? captureCollapsedDiffFiles() : null;
+
   const st = RUN_STATE_LABELS[run.status] || { text: run.status, cls: "state-cleaned" };
-  const step2Done = run.status === "evaluated" || run.revealed || run.status === "cleaned";
+  const step2Done = ["evaluated", "failed", "decided", "cleaned"].includes(run.status) || run.revealed;
   const step3Done = Boolean(run.revealed);
   const step4Done = run.status === "cleaned";
 
@@ -657,8 +946,18 @@ function renderActiveArenaRun() {
       : `<span class="meta-tag">切片体积 ${run.slice_summary.sliced_tokens} Tokens（微型仓基线 ${run.slice_summary.full_repo_tokens}）</span>`;
   }
 
+  const livePollingBadge = hasInFlightCandidates(run)
+    ? `<span class="pulse-pill"><span class="pulse-dot"></span>实时追踪进度中</span>`
+    : "";
+
   const cmdStr = (run.test_cmd || []).join(" ");
-  const candidatesHtml = (run.candidates || []).map((c) => renderSlotColumn(run, c)).join("");
+  const candidatesHtml = (run.candidates || []).map((c) => {
+    const prevKey = `${run.id}:${c.slot_label}`;
+    const prevSt = state.prevSlotStates[prevKey];
+    const justEvaluated = (prevSt === "queued" || prevSt === "executing") && c.status === "evaluated";
+    state.prevSlotStates[prevKey] = c.status;
+    return renderSlotColumn(run, c, justEvaluated);
+  }).join("");
 
   wrap.innerHTML = `
     <div class="panel run-brief-card">
@@ -667,6 +966,7 @@ function renderActiveArenaRun() {
           <div class="run-title-line">
             <h3 class="run-title">${escapeHtml(run.task_title)}</h3>
             <span class="state-badge ${st.cls}">${st.text}</span>
+            ${livePollingBadge}
             <span class="meta-tag">类别：${escapeHtml(run.task_category)}</span>
             <span class="meta-tag">基准：${escapeHtml((run.base_commit || "").slice(0, 8))}</span>
             ${sliceBadge}
@@ -679,8 +979,8 @@ function renderActiveArenaRun() {
         </div>
         <div class="stepper">
           <span class="step-node done">1. 隔离建仓</span>
-          <span class="step-node ${step2Done ? "done" : "current"}">2. 回收验收</span>
-          <span class="step-node ${step3Done ? "done" : (run.status === "evaluated" ? "current" : "")}">3. 盲评揭晓</span>
+          <span class="step-node ${step2Done ? "done" : "current"}">2. 自动执行/回收</span>
+          <span class="step-node ${step3Done ? "done" : ((run.status === "evaluated" || run.status === "failed") ? "current" : "")}">3. 盲评揭晓</span>
           <span class="step-node ${step4Done ? "done" : (step3Done ? "current" : "")}">4. 导出清理</span>
         </div>
       </div>
@@ -692,6 +992,86 @@ function renderActiveArenaRun() {
 
     ${renderCeremonyDock(run)}
   `;
+
+  restoreCollapsedDiffFiles(collapsedSet);
+}
+
+async function openArtifactDrawer(runId, slotLabel) {
+  try {
+    const data = await apiFetch(
+      `/api/arena/runs/${encodeURIComponent(runId)}/candidates/${encodeURIComponent(slotLabel)}/artifact`
+    );
+    const slotTitle = slotLabel === "slot_a" ? "Slot A" : "Slot B";
+    $("artifact-drawer-eyebrow").textContent = data.revealed
+      ? "REVEALED EXECUTION REPORT · 已揭晓候选产物与报告"
+      : "BLIND SANITIZED ARTIFACT · 盲评脱敏只读预览";
+    $("artifact-drawer-title").textContent = data.revealed && data.model_name
+      ? `${slotTitle} — ${data.model_name} (${data.runner_type || "-"})`
+      : `${slotTitle} — 候选生成建议与验收摘要`;
+
+    const metaPills = [
+      `<span class="meta-tag">状态：${escapeHtml(data.execution_summary || data.status)}</span>`,
+    ];
+    if (data.runner_duration_ms !== null && data.runner_duration_ms !== undefined) {
+      metaPills.push(`<span class="meta-tag">模型耗时：${data.runner_duration_ms} ms</span>`);
+    }
+    if (data.input_tokens !== null && data.input_tokens !== undefined) {
+      metaPills.push(`<span class="meta-tag">输入 ${data.input_tokens} / 输出 ${data.output_tokens ?? 0} Tokens</span>`);
+    }
+    if (data.runner_truncated) {
+      metaPills.push(`<span class="state-badge state-awaiting">输出已达上限截断</span>`);
+    }
+    $("artifact-drawer-meta").innerHTML = metaPills.join("");
+
+    const copyBtn = $("btn-copy-artifact");
+    state.activeArtifactText = data.artifact_markdown || data.runner_stdout || "";
+    copyBtn.hidden = !state.activeArtifactText;
+
+    const blocks = [];
+    if (data.artifact_markdown) {
+      blocks.push(`
+        <div>
+          <div class="section-caption" style="margin-bottom:6px">只读建议产物 Markdown（不会自动覆写源码，可审阅后手动应用）</div>
+          <pre class="raw-markdown-box mono">${escapeHtml(data.artifact_markdown)}</pre>
+        </div>
+      `);
+    }
+    if (data.revealed && data.runner_stdout && !data.artifact_markdown) {
+      blocks.push(`
+        <div>
+          <div class="section-caption" style="margin-bottom:6px">Runner 标准输出 (stdout)</div>
+          <pre class="raw-markdown-box mono">${escapeHtml(data.runner_stdout)}</pre>
+        </div>
+      `);
+    }
+    if (data.revealed && data.runner_stderr) {
+      blocks.push(`
+        <div>
+          <div class="section-caption" style="margin-bottom:6px">Runner 诊断输出 (stderr)</div>
+          <pre class="raw-markdown-box mono">${escapeHtml(data.runner_stderr)}</pre>
+        </div>
+      `);
+    }
+    if (data.test_output) {
+      blocks.push(`
+        <div>
+          <div class="section-caption" style="margin-bottom:6px">统一验收输出 (Exit ${data.test_exit_code ?? "-"})</div>
+          <pre class="raw-markdown-box mono">${escapeHtml(data.test_output)}</pre>
+        </div>
+      `);
+    }
+    if (!blocks.length) {
+      blocks.push(`<div class="empty-mini">当前槽位暂无可展示的建议文本或执行输出</div>`);
+    }
+    $("artifact-drawer-body").innerHTML = blocks.join("");
+    $("artifact-drawer-backdrop").hidden = false;
+  } catch (err) {
+    showToast(`读取候选产物失败：${err.message}`, "error");
+  }
+}
+
+function closeArtifactDrawer() {
+  $("artifact-drawer-backdrop").hidden = true;
 }
 
 async function selectArenaRun(runId) {
@@ -701,12 +1081,13 @@ async function selectArenaRun(runId) {
     const detail = await apiFetch(`/api/arena/runs/${encodeURIComponent(runId)}`);
     state.activeRun = detail;
     renderActiveArenaRun();
+    syncArenaPolling();
   } catch (err) {
     showToast(`加载盲评详情失败：${err.message}`, "error");
   }
 }
 
-async function loadArenaRuns() {
+async function loadArenaRuns(opts = { reloadDetail: true }) {
   try {
     const res = await apiFetch("/api/arena/runs");
     state.runs = res.runs || [];
@@ -714,11 +1095,12 @@ async function loadArenaRuns() {
       state.activeRunId = state.runs[0].id;
     }
     renderArenaRunsPills();
-    if (state.activeRunId) {
+    if (state.activeRunId && opts.reloadDetail !== false) {
       await selectArenaRun(state.activeRunId);
-    } else {
+    } else if (!state.activeRunId) {
       state.activeRun = null;
       renderActiveArenaRun();
+      stopArenaPolling();
     }
   } catch (err) {
     showToast(`读取盲评列表失败：${err.message}`, "error");
@@ -735,10 +1117,10 @@ async function submitCreateArena(ev) {
     showToast("请填写至少一个目标文件或符号", "error");
     return;
   }
-  const m1 = $("arena-model-1").value.trim();
-  const m2 = $("arena-model-2").value.trim();
-  if (!m1 || !m2) {
-    showToast("请提供两个参赛模型名称", "error");
+  const spec1 = readSlotSpecFromForm(1);
+  const spec2 = readSlotSpecFromForm(2);
+  if (!spec1.model_name || !spec2.model_name) {
+    showToast("请为两个候选槽位填写有效的模型名称", "error");
     return;
   }
 
@@ -754,18 +1136,24 @@ async function submitCreateArena(ev) {
         prompt: $("arena-prompt").value.trim(),
         category: $("arena-category").value,
         test_cmd: $("arena-test-cmd").value.trim(),
-        models: [m1, m2],
+        slot_specs: [spec1, spec2],
       },
     });
-    // 重置新建表单文本并收起抽屉，避免页面可视区域残留输入的模型对
+    // 提交后立即重置表单状态并收起抽屉，防止界面残留输入映射
     $("arena-title").value = "";
     $("arena-prompt").value = "";
+    applyComboPreset("sol_vs_carbon");
     $("arena-create-drawer").hidden = true;
 
     state.activeRunId = created.id;
     state.activeRun = created;
     await loadArenaRuns();
-    showToast("盲评对局已创建，双候选已随机分配至匿名槽位", "success");
+    showToast(
+      created.status === "running"
+        ? "盲评任务已异步入队，后台正在并行执行并自动同步状态"
+        : "盲评对局已创建，双候选已随机分配至匿名槽位",
+      "success"
+    );
   } catch (err) {
     showToast(`创建盲评失败：${err.message}`, "error");
   } finally {
@@ -784,7 +1172,6 @@ function renderLedger(data) {
   $("kpi-pass-rate").textContent = `${((totals.overall_first_pass_rate || 0) * 100).toFixed(1)}%`;
   $("kpi-saved-tokens").textContent = Number(totals.saved_tokens || 0).toLocaleString();
 
-  // 渲染类别筛选标签
   const pillsWrap = $("ledger-category-pills");
   const cats = ["all", ...(data.categories || [])];
   pillsWrap.innerHTML = cats.map((cat) => {
@@ -817,7 +1204,7 @@ function renderLedger(data) {
           <th>评测轮数</th>
           <th>一次通过率</th>
           <th>盲评胜率</th>
-          <th>平均验收耗时</th>
+          <th>平均耗时</th>
           <th>累计节省 Token</th>
           <th>实测消耗 / 估算成本</th>
         </tr>
@@ -826,9 +1213,9 @@ function renderLedger(data) {
         ${rows.map((r) => {
           const costStr = r.est_cost_usd !== null && r.est_cost_usd !== undefined
             ? `$${Number(r.est_cost_usd).toFixed(4)}`
-            : "零 Key 交接";
+            : "本机 / 零 Key";
           const tokStr = r.total_tokens !== null && r.total_tokens !== undefined
-            ? `${Number(r.total_tokens).toLocaleString()} tok / ${costStr}`
+            ? `${Number(r.total_tokens).toLocaleString()} tok · ${costStr}`
             : costStr;
           return `
             <tr>
@@ -863,13 +1250,19 @@ async function loadLedgerSummary() {
 /* ==================== 全局事件委托与绑定 ==================== */
 
 function bindEvents() {
-  // 顶部 Tab 切换
   document.querySelectorAll(".view-tab").forEach((tab) => {
     tab.addEventListener("click", () => switchView(tab.dataset.view));
   });
 
-  // 键盘数字键 1 / 2 / 3 快捷切屏
+  document.addEventListener("visibilitychange", () => {
+    syncArenaPolling();
+  });
+
   document.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape" && !$("artifact-drawer-backdrop").hidden) {
+      closeArtifactDrawer();
+      return;
+    }
     const tag = document.activeElement?.tagName;
     if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || ev.metaKey || ev.ctrlKey || ev.altKey) {
       return;
@@ -901,7 +1294,6 @@ function bindEvents() {
     }
   });
 
-  // 预算滑块与输入框双向同步
   const syncBudget = (rangeId, numId, labelId) => {
     const r = $(rangeId);
     const n = $(numId);
@@ -920,7 +1312,6 @@ function bindEvents() {
 
   $("slice-form").addEventListener("submit", submitSlice);
 
-  // 切片预览切换与复制
   document.querySelectorAll("[data-preview-mode]").forEach((btn) => {
     btn.addEventListener("click", () => {
       state.slicePreviewMode = btn.dataset.previewMode;
@@ -950,7 +1341,19 @@ function bindEvents() {
     showToast("已将当前切片仓库与目标带入盲评竞技场", "info");
   });
 
-  // 竞技场控制
+  // 槽位配置联动监听
+  [1, 2].forEach((idx) => {
+    $(`spec-runner-${idx}`).addEventListener("change", () => {
+      document.querySelectorAll("[data-action='apply-combo-preset']").forEach((b) => b.classList.remove("active"));
+      syncSlotSpecControls(idx);
+    });
+    $(`spec-model-select-${idx}`).addEventListener("change", (ev) => {
+      const customInp = $(`spec-model-custom-${idx}`);
+      customInp.hidden = ev.target.value !== "__custom__";
+      if (!customInp.hidden) customInp.focus();
+    });
+  });
+
   $("btn-toggle-create-arena").addEventListener("click", () => {
     const drawer = $("arena-create-drawer");
     drawer.hidden = !drawer.hidden;
@@ -961,6 +1364,17 @@ function bindEvents() {
   $("btn-refresh-arena").addEventListener("click", () => loadArenaRuns());
   $("arena-create-form").addEventListener("submit", submitCreateArena);
   $("btn-refresh-ledger").addEventListener("click", () => loadLedgerSummary());
+
+  // 抽屉关闭与复制
+  $("btn-close-artifact").addEventListener("click", closeArtifactDrawer);
+  $("artifact-drawer-backdrop").addEventListener("click", (ev) => {
+    if (ev.target.id === "artifact-drawer-backdrop") closeArtifactDrawer();
+  });
+  $("btn-copy-artifact").addEventListener("click", () => {
+    if (state.activeArtifactText) {
+      copyText(state.activeArtifactText, "已复制候选建议内容");
+    }
+  });
 
   // 统一动态动作委托
   document.body.addEventListener("click", async (ev) => {
@@ -1007,13 +1421,14 @@ function bindEvents() {
       renderSlicePreviewBody();
       const el = document.querySelector(`[data-section-file="${CSS.escape(target.dataset.file)}"]`);
       if (el) el.scrollIntoView({ behavior: "smooth", block: "nearest" });
-    } else if (action === "fill-model") {
-      const input = $(target.dataset.input);
-      if (input) input.value = target.dataset.value;
+    } else if (action === "apply-combo-preset") {
+      applyComboPreset(target.dataset.preset);
     } else if (action === "select-arena-run") {
       await selectArenaRun(target.dataset.id);
     } else if (action === "copy-text") {
       await copyText(target.dataset.copy || "", target.dataset.msg || "已复制");
+    } else if (action === "open-artifact-drawer") {
+      await openArtifactDrawer(target.dataset.runId, target.dataset.slot);
     } else if (action === "toggle-diff-file") {
       const card = target.closest(".diff-file");
       if (card) card.classList.toggle("collapsed");
@@ -1033,16 +1448,32 @@ function bindEvents() {
           { method: "POST", body: {} }
         );
         await selectArenaRun(target.dataset.runId);
-        await loadArenaRuns();
+        await loadArenaRuns({ reloadDetail: false });
         showToast(`已完成 ${target.dataset.slot === "slot_a" ? "Slot A" : "Slot B"} 改动回收与验收`, "success");
       } catch (err) {
         showToast(`回收失败：${err.message}`, "error");
         target.disabled = false;
         target.textContent = origText;
       }
+    } else if (action === "cancel-run") {
+      target.disabled = true;
+      try {
+        const cancelled = await apiFetch(
+          `/api/arena/runs/${encodeURIComponent(target.dataset.runId)}/cancel`,
+          { method: "POST", body: {} }
+        );
+        state.activeRun = cancelled;
+        renderActiveArenaRun();
+        syncArenaPolling();
+        await loadArenaRuns({ reloadDetail: false });
+        showToast("已停止当前轮次后台自动任务，工作区已保留", "info");
+      } catch (err) {
+        showToast(`停止失败：${err.message}`, "error");
+        target.disabled = false;
+      }
     } else if (action === "pick-verdict") {
       state.selectedVerdict = target.dataset.verdict;
-      renderActiveArenaRun();
+      renderActiveArenaRun({ preserveScroll: true });
     } else if (action === "submit-verdict") {
       target.disabled = true;
       try {
@@ -1052,7 +1483,8 @@ function bindEvents() {
         );
         state.activeRun = revealed;
         renderActiveArenaRun();
-        await loadArenaRuns();
+        stopArenaPolling();
+        await loadArenaRuns({ reloadDetail: false });
         showToast("盲评已揭晓！真实模型身份与胜负记录已写入账本", "success");
       } catch (err) {
         showToast(`提交裁决失败：${err.message}`, "error");
@@ -1067,7 +1499,8 @@ function bindEvents() {
         );
         state.activeRun = cleaned;
         renderActiveArenaRun();
-        await loadArenaRuns();
+        stopArenaPolling();
+        await loadArenaRuns({ reloadDetail: false });
         showToast("已安全清理临时 Worktree、临时分支与交接文件", "success");
       } catch (err) {
         showToast(`清理失败：${err.message}`, "error");
@@ -1082,6 +1515,7 @@ function bindEvents() {
 
 async function bootstrap() {
   renderSliceTargetChips();
+  applyComboPreset("sol_vs_carbon");
   bindEvents();
   await Promise.all([loadHealth(false), loadSliceHistory()]);
   await inspectRepo(true);

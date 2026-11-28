@@ -21,7 +21,8 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 from . import runners as runners_pkg
 from .arena import Arena, SLOTS
-from .models import Section, SliceRequest
+from .dispatcher import stop_workers
+from .models import EFFORTS, Section, SliceRequest, SlotSpec
 from .process import git, repo_root
 from .slicer import DEFINITIONS, first_line, load_sources, build_slice
 from .storage import DATA_DIR, Storage
@@ -29,6 +30,7 @@ from .storage import DATA_DIR, Storage
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 WEB_DIR = PROJECT_ROOT / "web"
 MAX_BODY_BYTES = 1024 * 1024  # 1 MiB 请求体上限
+MAX_ARTIFACT_READ_BYTES = 256 * 1024
 HEALTH_CACHE_TTL = 10.0
 
 MIME_TYPES = {
@@ -51,6 +53,8 @@ CONFLICT_SUBSTRINGS = (
     "请先回收并验收全部候选",
     "已被占用",
     "请先清理工作区",
+    "不能作为胜者",
+    "任务正在停止",
 )
 
 
@@ -127,16 +131,28 @@ def _summarize_slice_dict(data: dict[str, Any]) -> dict[str, Any]:
     return enriched
 
 
+def _safe_artifact_file(data_dir: Path, run_id: str, slot: str) -> Path | None:
+    base = data_dir.resolve() / "outputs" / run_id
+    candidate = base / f"{slot}.md"
+    if base.resolve() != base or candidate.is_symlink():
+        return None
+    return candidate if candidate.is_file() else None
+
+
 def _enrich_candidate(db: Storage, run_id: str, revealed: bool, cand: dict[str, Any]) -> dict[str, Any]:
     item = dict(cand)
     slot = item.get("slot_label", "")
-    pack_file = db.path.parent / "handoffs" / run_id / f"{slot}.json"
-    pack_str: str | None = str(pack_file) if pack_file.is_file() else None
+    data_root = db.path.parent
+    pack_dir = data_root / "handoffs" / run_id
+    pack_file = pack_dir / f"{slot}.json"
+    pack_ok = pack_dir.resolve() == pack_dir and not pack_file.is_symlink() and pack_file.is_file()
+    pack_str: str | None = str(pack_file) if pack_ok else None
     if pack_str and not revealed:
         identities = db._identity_pattern(run_id)
         if identities:
             pack_str = identities.sub("〔已隐藏〕", pack_str)
     item["pack_path"] = pack_str
+    item["has_artifact"] = _safe_artifact_file(data_root, run_id, slot) is not None
     return item
 
 
@@ -351,6 +367,35 @@ def _parse_test_cmd(raw: Any) -> list[str]:
     raise ApiError(HTTPStatus.BAD_REQUEST, "bad_request", "验收命令必须是非空命令字符串或字符串数组")
 
 
+def _parse_slot_specs(raw: Any) -> list[SlotSpec]:
+    if not isinstance(raw, list) or len(raw) != 2:
+        raise ApiError(HTTPStatus.BAD_REQUEST, "bad_request", "slot_specs 必须包含恰好两个候选槽位配置")
+    allowed_keys = {"runner_type", "model_name", "reasoning_effort"}
+    specs: list[SlotSpec] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            raise ApiError(HTTPStatus.BAD_REQUEST, "bad_request", "每个槽位配置必须是 JSON 对象")
+        extra = set(item) - allowed_keys
+        if extra:
+            raise ApiError(HTTPStatus.BAD_REQUEST, "bad_request", "槽位配置包含未定义的字段")
+        runner_type = item.get("runner_type")
+        if runner_type not in ("handoff_pack", "codex_cli", "ollama_http"):
+            raise ApiError(HTTPStatus.BAD_REQUEST, "bad_request", "不支持的槽位运行器类型")
+        model_name = item.get("model_name")
+        if not isinstance(model_name, str) or not model_name.strip():
+            raise ApiError(HTTPStatus.BAD_REQUEST, "bad_request", "候选模型名称不能为空")
+        effort = item.get("reasoning_effort")
+        if effort == "":
+            effort = None
+        if effort is not None and (not isinstance(effort, str) or effort not in EFFORTS):
+            raise ApiError(HTTPStatus.BAD_REQUEST, "bad_request", "不支持的推理强度配置")
+        try:
+            specs.append(SlotSpec(runner_type=runner_type, model_name=model_name, reasoning_effort=effort))
+        except ValueError as exc:
+            raise ApiError(HTTPStatus.BAD_REQUEST, "bad_request", str(exc)) from exc
+    return specs
+
+
 def _classify_value_error(exc: ValueError) -> ApiError:
     msg = str(exc)
     if msg in NOT_FOUND_MESSAGES:
@@ -394,16 +439,25 @@ class AlloyHTTPServer(ThreadingHTTPServer):
                 self._owned_runs.add(result["id"])
             return result
 
+    def track_run_state(self, run_id: str, status: str) -> None:
+        if status != "running":
+            with self._dispatch_lock:
+                self._owned_runs.discard(run_id)
+
     def server_close(self):
         super().server_close()
         with self._dispatch_lock:
             self._closing = True
             issued, self._owned_runs = self._owned_runs, set()
-        if issued:
-            with Storage(self.db_path) as db:
-                for rid in issued:
-                    if db.conn.execute("SELECT 1 FROM arena_runs WHERE id=? AND status='running'", (rid,)).fetchone():
-                        Arena(db).cancel(rid)
+        if issued and self.db_path.is_file():
+            try:
+                with Storage(self.db_path) as db:
+                    for rid in issued:
+                        if db.conn.execute("SELECT 1 FROM arena_runs WHERE id=? AND status='running'", (rid,)).fetchone():
+                            Arena(db).cancel(rid)
+            except Exception:
+                pass
+        stop_workers(self.db_path, timeout=5.0)
 
     def probe_runners(self, *, force: bool = False) -> dict[str, Any]:
         with self._health_lock:
@@ -521,6 +575,38 @@ class AlloyRequestHandler(BaseHTTPRequestHandler):
     def do_DELETE(self) -> None:
         self._dispatch("DELETE")
 
+    def _verify_api_origin(self, method: str) -> None:
+        """拦截 DNS Rebinding 与跨站 CSRF 请求，保护本地命令执行与状态变更端点。"""
+        port = self.server.server_port
+        bind_ip = self.server.server_address[0]
+        allowed_hosts = {f"{bind_ip}:{port}", f"127.0.0.1:{port}", f"localhost:{port}"}
+        host_header = (self.headers.get("Host") or "").strip().lower()
+        if host_header not in allowed_hosts:
+            raise ApiError(HTTPStatus.FORBIDDEN, "invalid_host", "拒绝非本机回环 Host 请求")
+        if method == "POST":
+            origin = self.headers.get("Origin")
+            if origin is not None and origin.strip().lower() != f"http://{host_header}":
+                raise ApiError(HTTPStatus.FORBIDDEN, "invalid_origin", "拒绝跨源写操作请求")
+            fetch_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+            if fetch_site == "cross-site":
+                raise ApiError(HTTPStatus.FORBIDDEN, "invalid_origin", "拒绝跨站请求")
+
+    def _scrub_blind_error(self, path: str, message: str) -> str:
+        match = re.match(r"^/api/arena/runs/([0-9a-f]{32})(?:/|$)", path)
+        if not match or not self.server.db_path.is_file():
+            return message
+        run_id = match.group(1)
+        try:
+            with Storage(self.server.db_path) as db:
+                row = db.conn.execute("SELECT revealed FROM arena_runs WHERE id=?", (run_id,)).fetchone()
+                if row is not None and not bool(row["revealed"]):
+                    identities = db._identity_pattern(run_id)
+                    if identities:
+                        return identities.sub("〔已隐藏〕", message)
+        except Exception:
+            pass
+        return message
+
     def _dispatch(self, method: str) -> None:
         self._body_consumed = False
         parsed = urlparse(self.path)
@@ -530,19 +616,23 @@ class AlloyRequestHandler(BaseHTTPRequestHandler):
             if path.startswith("/api/"):
                 if method == "HEAD":
                     raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method_not_allowed", "接口不支持 HEAD 请求")
+                self._verify_api_origin(method)
                 self._handle_api(method, path, query)
                 return
             if method not in ("GET", "HEAD"):
                 raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method_not_allowed", "静态资源仅支持 GET/HEAD 请求")
             self._serve_static(path, head_only=(method == "HEAD"))
         except ApiError as err:
+            err.message = self._scrub_blind_error(path, err.message)
             self._send_error_json(err)
         except ValueError as exc:
-            self._send_error_json(_classify_value_error(exc))
-        except sqlite3.Error as exc:
-            self._send_error_json(ApiError(HTTPStatus.INTERNAL_SERVER_ERROR, "storage_error", f"数据库操作失败：{exc}"))
-        except OSError as exc:
-            self._send_error_json(ApiError(HTTPStatus.BAD_REQUEST, "io_error", f"文件系统操作失败：{exc}"))
+            classified = _classify_value_error(exc)
+            classified.message = self._scrub_blind_error(path, classified.message)
+            self._send_error_json(classified)
+        except sqlite3.Error:
+            self._send_error_json(ApiError(HTTPStatus.INTERNAL_SERVER_ERROR, "storage_error", "数据库操作失败，请稍后重试"))
+        except OSError:
+            self._send_error_json(ApiError(HTTPStatus.BAD_REQUEST, "io_error", "文件系统访问失败，请检查仓库或目录权限"))
         except Exception:
             self._send_error_json(ApiError(HTTPStatus.INTERNAL_SERVER_ERROR, "internal_error", "服务器内部未预期错误"))
 
@@ -632,28 +722,33 @@ class AlloyRequestHandler(BaseHTTPRequestHandler):
                 if "test_cmd" not in body:
                     raise ApiError(HTTPStatus.BAD_REQUEST, "bad_request", "缺少必填字段：验收命令")
                 test_cmd = _parse_test_cmd(body["test_cmd"])
-                models = _require_str_list(body, "models", label="候选模型") if "models" in body else None
-                specs = body.get("slot_specs")
-                if specs is not None:
-                    port = self.server.server_port
-                    local_hosts = {f"{self.server.server_address[0]}:{port}", f"localhost:{port}"}
-                    host_header = self.headers.get("Host", "").lower()
-                    origin = self.headers.get("Origin")
-                    if host_header not in local_hosts or (origin is not None and origin != f"http://{host_header}"):
-                        raise ApiError(HTTPStatus.FORBIDDEN, "invalid_origin", "派发仅接受本机同源请求")
+                has_models = "models" in body and body["models"] is not None
+                has_specs = "slot_specs" in body and body["slot_specs"] is not None
+                if has_models == has_specs:
+                    raise ApiError(HTTPStatus.BAD_REQUEST, "bad_request", "请提供 models 或 slot_specs 中的一种候选配置")
+                if has_models:
+                    models = _require_str_list(body, "models", label="候选模型")
+                    if len(models) != 2:
+                        raise ApiError(HTTPStatus.BAD_REQUEST, "bad_request", "盲评任务必须提供恰好两个候选模型名称")
+                    specs = None
+                else:
                     if self.headers.get_content_type() != "application/json":
                         raise ApiError(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "invalid_type", "槽位配置需要 JSON 请求")
+                    models = None
+                    specs = _parse_slot_specs(body["slot_specs"])
                 category = _require_str(body, "category", "task_category", label="任务类别", default="通用")
                 max_chars = _require_int(body, "max_chars", label="字符预算", default=32000, minimum=1, maximum=500000)
                 token_budget = _require_int(body, "token_budget", label="Token 预算", default=8000, minimum=1, maximum=125000)
                 with Storage(self.server.db_path) as db:
-                    created = self.server.create_run(db,
+                    created = self.server.create_run(
+                        db,
                         repo_path,
                         targets,
                         title,
                         prompt,
                         test_cmd,
-                        models, slot_specs=specs,
+                        models,
+                        slot_specs=specs,
                         category=category,
                         max_chars=max_chars,
                         token_budget=token_budget,
@@ -663,13 +758,74 @@ class AlloyRequestHandler(BaseHTTPRequestHandler):
                 return
             raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method_not_allowed", "仅支持 GET/POST /api/arena/runs")
 
-        run_match = re.fullmatch(r"/api/arena/runs/([0-9a-f]{32})", clean_path)
+        run_match = re.fullmatch(r"/api/arena/runs/([0-9a-f]{32})(?:/status)?", clean_path)
         if run_match:
             if method != "GET":
-                raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method_not_allowed", "仅支持 GET /api/arena/runs/{run_id}")
+                raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method_not_allowed", "仅支持 GET 查询盲评状态详情")
             run_id = run_match.group(1)
             with Storage(self.server.db_path) as db:
                 detail = _enrich_run_detail(db, Arena(db).status(run_id))
+            self.server.track_run_state(run_id, detail["status"])
+            self._send_json(HTTPStatus.OK, detail)
+            return
+
+        artifact_match = re.fullmatch(r"/api/arena/runs/([0-9a-f]{32})/candidates/(slot_[ab])/artifact", clean_path)
+        if artifact_match:
+            if method != "GET":
+                raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method_not_allowed", "仅支持 GET 读取候选建议与执行摘要")
+            run_id, slot = artifact_match.groups()
+            with Storage(self.server.db_path) as db:
+                run_row = db._run(run_id)
+                revealed = bool(run_row["revealed"])
+                public_cand = db.get_candidate(run_id, slot)
+                identities = None if revealed else db._identity_pattern(run_id)
+                artifact_file = _safe_artifact_file(db.path.parent, run_id, slot)
+                artifact_md: str | None = None
+                artifact_clipped = False
+                if artifact_file is not None:
+                    with artifact_file.open("rb") as stream:
+                        raw_bytes = stream.read(MAX_ARTIFACT_READ_BYTES + 1)
+                    if len(raw_bytes) > MAX_ARTIFACT_READ_BYTES:
+                        artifact_clipped = True
+                        raw_bytes = raw_bytes[:MAX_ARTIFACT_READ_BYTES]
+                    artifact_md = raw_bytes.decode("utf-8", errors="replace")
+                    if identities:
+                        artifact_md = identities.sub("〔已隐藏〕", artifact_md)
+                payload: dict[str, Any] = {
+                    "run_id": run_id,
+                    "slot_label": slot,
+                    "revealed": revealed,
+                    "status": public_cand["status"],
+                    "has_artifact": artifact_md is not None,
+                    "artifact_markdown": artifact_md,
+                    "runner_truncated": bool(public_cand.get("runner_truncated")) or artifact_clipped,
+                    "execution_summary": public_cand.get("execution_summary", ""),
+                    "error_message": public_cand.get("error_message", ""),
+                    "runner_duration_ms": public_cand.get("runner_duration_ms"),
+                    "test_duration_ms": public_cand.get("test_duration_ms"),
+                    "runner_exit_code": public_cand.get("runner_exit_code"),
+                    "test_exit_code": public_cand.get("test_exit_code"),
+                    "input_tokens": public_cand.get("input_tokens"),
+                    "output_tokens": public_cand.get("output_tokens"),
+                    "test_output": public_cand.get("test_output", ""),
+                }
+                if revealed:
+                    for field_name in ("model_name", "runner_type", "reasoning_effort",
+                                       "runner_stdout", "runner_stderr", "notes"):
+                        payload[field_name] = public_cand.get(field_name)
+            self._send_json(HTTPStatus.OK, payload)
+            return
+
+        cancel_match = re.fullmatch(r"/api/arena/runs/([0-9a-f]{32})/cancel", clean_path)
+        if cancel_match:
+            if method != "POST":
+                raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method_not_allowed", "仅支持 POST 取消当前轮次自动执行")
+            run_id = cancel_match.group(1)
+            self._read_json_body(allow_empty=True)
+            with Storage(self.server.db_path) as db:
+                cancelled = Arena(db).cancel(run_id)
+                detail = _enrich_run_detail(db, cancelled)
+            self.server.track_run_state(run_id, detail["status"])
             self._send_json(HTTPStatus.OK, detail)
             return
 

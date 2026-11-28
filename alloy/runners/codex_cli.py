@@ -8,6 +8,7 @@ import shutil
 import time
 from pathlib import Path
 
+from ..models import EFFORTS
 from ..process import run
 from .base import Runner, RunnerResult, RunnerTask
 
@@ -33,6 +34,8 @@ class CodexCliRunner(Runner):
                  reasoning_effort: str | None = None):
         if not math.isfinite(timeout) or timeout <= 0 or output_limit < 1:
             raise ValueError("Codex 超时或输出上限无效")
+        if reasoning_effort is not None and reasoning_effort not in EFFORTS:
+            raise ValueError("不支持的推理强度")
         self.timeout = timeout
         self.output_limit = output_limit
         self.reasoning_effort = reasoning_effort
@@ -86,6 +89,15 @@ class CodexCliRunner(Runner):
 
         argv = [str(exe), "-a", "never", command, *flags]
         effort = self.reasoning_effort if reasoning_effort is None else reasoning_effort
+        if effort is not None and effort not in EFFORTS:
+            raise ValueError("不支持的推理强度")
+        if model is not None and (
+            not isinstance(model, str)
+            or not model.strip()
+            or len(model) > 128
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in model)
+        ):
+            raise ValueError("模型参数包含非法字符")
         for key, value in (("model", model), ("model_reasoning_effort", effort)):
             if value is not None:
                 argv.extend(("-c", f"{key}={json.dumps(value, ensure_ascii=False)}"))

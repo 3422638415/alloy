@@ -3,30 +3,31 @@
 更新时间：2026-11-28
 
 ## 1. 当前版本与 Git 状态
-- 当前阶段：`v0.1` 核心引擎、自动 Runner、本地 HTTP API 和 Web 控制台已集成
-- 本次交付分支：`feat/auto-dispatch`，基于已集成三个功能分支的 `main`（6359a7c）
+- 当前版本：**`v0.1.0`（正式封版就绪）**
+- 主干分支：`main`（已完成核心引擎、自动 Runner、异步调度器、本地 HTTP API、高质感 Web 控制台合龙与跨模型安全终审）
 - 项目路径：`/Users/dream/Projects/alloy`
 
-## 2. 已完成
-- 完成本机环境与工具链实测（Python 3.15.2、Node v24.14.0、Git 2.54.0、`codex-cli 0.171.0`、Ollama 0.40.16、SQLite 3.54.0；确认无 `agy` CLI）。
-- 确定项目名称 **Alloy** 与三类一等 Runner（`codex_cli` / `ollama_http` / `handoff_pack`）。
-- 完成 `README.md`、`AGENTS.md`、`docs/ARCHITECTURE.md`、`docs/PROMPTS_V0.1.md` 初始化。
-- 已实现 Python AST 双预算切片、WAL 四表存储、双槽 Worktree 盲评、人工交接 Runner 与 CLI 操作（`slice` / `arena` / `ledger` / `health` / `serve`）。
-- 已实现仅监听 `127.0.0.1:8788` 的零依赖本地 HTTP API 服务（`alloy/server.py`），完整覆盖 `/api/health`、`/api/repo/inspect`、`/api/slice`、`/api/slices*`、`/api/arena/runs*`（含 `collect` / `decide` / `cleanup` / `patch`）与 `/api/ledger/summary`，内置回环地址强制校验、路径穿越拦截、请求体上限保护与盲评未揭晓强制脱敏。
-- 已构建 100% 离线零构建本地 Web 控制台（`web/index.html`、`web/styles.css`、`web/app.js` 及 `web/modules/`），覆盖顶部本机运行器实时探测状态条、AST 上下文切片器、双槽盲评竞技场（含带行号红绿着色可折叠 Unified Diff 与揭晓仪式交互）及原生 SVG 模型效能账本。
-- `feat/core-engine` 在临时仓库通过 20 项测试及完整 CLI 流程。胜者补丁已在独立副本实际应用，主仓草稿保留。命令与样本输出见 [架构契约](ARCHITECTURE.md#cli-复现) 和 [会话日志](SESSION_LOG.md)。核心测试使用 Python 3.15.2，其 SQLite 模块链接 3.54.1，本机 SQLite 命令行版本为 3.54.0。
-- `feat/runners` 通过 38 项测试，包含 Codex 非交互执行与审阅、Ollama 流式与非流式建议、统一换算用量、异常降级及注册表。临时组合 UI 代码后通过 44 项测试，真实 `GET /api/health` 返回 200。
-- `feat/ui-studio` 的全量 26 项自动化测试（`python3 -m unittest discover -s tests -v`，含 `tests/test_server.py` 6 项服务端端到端集成测试）全部通过，并在真实浏览器完成三大视图联调验收（控制台 0 报错）。
-- `main` 合并验收通过全部 44 项测试。实测 `health` 及 `GET /api/health` 识别到 Codex 与两个 Ollama 模型，HTTP 保留人工交接状态及数据目录。已通过普通 `git worktree remove` 移除 Runner 临时 Worktree。
+## 2. 已完成里程碑（v0.1.0 全闭环）
+- **本机环境与零依赖基线**：适配 MacBook Air M4（Apple Silicon ARM64，16GB 统一内存，无风扇），后端纯 Python 3 标准库（实测 3.15.2 + SQLite WAL 3.54.1），前端零构建原生 ES6 + CSS + 内联 SVG（零外网 CDN）。
+- **AST 最小上下文切片器（`alloy/slicer.py`）**：支持精确提取类/方法源码、下游调用签名、上游调用点（±5 行）、关联测试签名与近 3 条提交记录，双预算优先级截断并持久化压缩率。
+- **三端 Runner 与后台持久异步调度（`alloy/runners/`、`alloy/dispatcher.py`）**：
+  - 原生支持 `codex_cli`（`codex exec/review` 沙箱执行与推理强度配置）、`ollama_http`（`127.0.0.1:11434` 建议产物生成与用量归一化）与 `handoff_pack`（面向 Antigravity / Carbon 的零 Key 交接包）。
+  - 基于文件锁租约与双线程 `ThreadPoolExecutor` 的持久队列异步派发、自动快照验收、单轮取消及优雅停机子进程回收。
+- **高质感本地 Web 控制台与 HTTP API（`alloy/server.py`、`web/`）**：
+  - 仅绑定 `127.0.0.1:8788`，全量 `/api/*` 实施 DNS Rebinding 与跨站 CSRF 防护，未揭晓阶段 API 响应、只读建议抽屉与异常消息全链路零身份泄漏。
+  - Web 控制台支持多 Runner 槽位配置与本机探测模型联动、5 组一键对决预设、运行中槽位按需脉冲轮询（空闲零轮询不耗电发热）、Ollama 建议只读侧滑抽屉、带行号可按文件折叠红绿 Unified Diff、仪式感揭晓与原生 SVG 效能账本。
+- **跨模型安全审计与全量验收**：
+  - 修复并加固跨站 CSRF / DNS Rebinding、产物抽屉未揭晓文本脱敏、符号链接重定向（`outputs/`、`handoffs/`、`patches/`）、模型参数控制字符校验、后台 Dispatcher 停机回收及异常隔离。
+  - 全量 **61 项自动化测试**（`python3 -m unittest discover -s tests -v`）100% 通过；真实浏览器端到端完成异步派发轮询、只读脱敏抽屉、盲选揭晓、补丁导出与账本联动验收（控制台 0 报错）。
 
-- `feat/auto-dispatch` 已接通槽位级配置、双线程后台派发、统一验收、单轮取消、建议文件与 CLI 进度查询。旧库按缺失列原地升级。全量 59 项测试通过，包含独立 CLI 进程间的排队与脱敏验证。
+## 3. v0.1 进度清单
+- [x] 核心后端引擎（`alloy/models.py`、`storage.py`、`slicer.py`、`worktree.py`、`alloy_cli.py`）与单元测试
+- [x] 自动 Runner（`codex_cli.py`、`ollama_http.py`）、异步调度器（`dispatcher.py`）与 Mock / 并发回归测试
+- [x] 本地 HTTP API 与高质感 Web 控制台（`alloy/server.py`、`web/`）多 Runner 异步升级与安全终审
+- [x] `README.md` 快速开始完善、`main` 合龙与 `v0.1.0` 封版验证
 
-## 3. v0.1 进度
-- [x] 核心后端引擎（`alloy/models.py`、`storage.py`、`slicer.py`、`worktree.py`、`alloy_cli.py`）与单元测试（已在 `feat/core-engine` 验收）
-- [x] 自动 Runner（`codex_cli.py`、`ollama_http.py`）、注册表、只读探测与 Mock 测试（已在 `feat/runners` 验收）
-- [x] 本地 HTTP API 与高质感 Web 控制台（`alloy/server.py`、`web/`、`tests/test_server.py`）及真实浏览器端到端盲评验收（已在 `feat/ui-studio` 完成）
-
-## 4. 已知约束与注意事项
-- Antigravity 无本机 CLI，Carbon 参与盲评统一通过 `handoff_pack`（结构化交接包 + 独立 Worktree 回收）闭环。
-- `alloy/server.py` 通过 `alloy.runners.probe_local_runners()` 获取自动 Runner 状态，按服务的数据目录补充人工交接信息。HTTP 创建接口已支持 `slot_specs`；现有 Web 创建表单继续使用兼容的模型列表，Carbon 可按架构文档第 5 节接入槽位配置和状态轮询。
-- v0.1 后端保持 Python 3 标准库零第三方依赖，前端零外网 CDN 依赖，保障 Apple Silicon 本机毫秒级离线启动与稳定性。
+## 4. 下一阶段（v0.2）启动准备状态
+- 存储层（WAL 四表 + 在线列迁移）、子进程管道（进程组超时 + ContextVar 取消信号）与 Runner 注册表边界清晰稳定，可直接在其上扩展：
+  1. **DAG 流水线引擎（`alloy run`）**：串联 `CodexCliRunner.exec`（写）→ `CodexCliRunner.review` / `OllamaHttpRunner`（审）→ `Worktrees.collect`（测）→ 失败回退重试与预算熔断；
+  2. **跨会话项目记忆压缩器（`alloy memory`）**：从胜者补丁与验收摘要增量提炼结构化项目事实；
+  3. **多语言静态切片扩展**与胜者补丁一键安全三方合并（`git apply --3way`）。

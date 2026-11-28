@@ -277,10 +277,19 @@
       <div class="panel arena-create-drawer" id="arena-create-drawer" hidden>
         <div class="drawer-header">
           <div>
-            <h3 class="panel-title">发起双模型隔离盲评（Git Worktree 零冲突）</h3>
-            <p class="panel-desc">系统将为两个候选模型随机分配匿名槽位 <code>Slot A</code> / <code>Slot B</code>，在裁判完成盲选前全程脱敏隐藏真实身份。</p>
+            <h3 class="panel-title">发起多 Runner 异步隔离盲评（Git Worktree 零冲突）</h3>
+            <p class="panel-desc">支持混合编排 <code>codex_cli</code> 自动改码、<code>ollama_http</code> 本地建议与 <code>handoff_pack</code> 桌面交接；系统随机分配匿名槽位并全程脱敏。</p>
           </div>
           <button type="button" class="icon-btn" id="btn-close-create-arena" aria-label="收起创建面板">✕</button>
+        </div>
+
+        <div class="combo-preset-bar" id="arena-combo-presets">
+          <span class="preset-bar-label">一键对决预设：</span>
+          <button type="button" class="combo-chip active" data-action="apply-combo-preset" data-preset="sol_vs_carbon">⚡ Codex Sol vs Carbon 桌面交接</button>
+          <button type="button" class="combo-chip" data-action="apply-combo-preset" data-preset="sol_vs_astra">⚔️ Codex Sol vs Astra（双自动）</button>
+          <button type="button" class="combo-chip" data-action="apply-combo-preset" data-preset="sol_vs_qwen">🧠 Codex Sol vs Ollama Qwen 3.5</button>
+          <button type="button" class="combo-chip" data-action="apply-combo-preset" data-preset="carbon_vs_qwen">🛠️ Carbon 交接 vs Ollama Qwen 3.5</button>
+          <button type="button" class="combo-chip" data-action="apply-combo-preset" data-preset="dual_handoff">🤝 双桌面 Agent 零 Key 交接</button>
         </div>
 
         <form id="arena-create-form" class="arena-form-grid">
@@ -313,24 +322,80 @@
           </div>
           <div class="field-group span-2">
             <label class="field-label" for="arena-test-cmd">统一自动验收命令（在各候选独立 Worktree 内执行）</label>
-            <input type="text" id="arena-test-cmd" class="text-input mono" placeholder='python3 -m unittest discover -s tests -v' required />
+            <input type="text" id="arena-test-cmd" class="text-input mono" placeholder="python3 -m unittest discover -s tests -v" required />
           </div>
-          <div class="field-group">
-            <label class="field-label" for="arena-model-1">参赛模型 1（随机分入匿名槽位）</label>
-            <input type="text" id="arena-model-1" class="text-input" value="Gemini 4 Carbon" required />
-            <div class="quick-chips" data-fill-input="arena-model-1" id="model-presets-1"></div>
+
+          <!-- 候选配置卡 1 -->
+          <div class="slot-spec-card" id="cand-spec-card-1">
+            <div class="slot-spec-head">
+              <span class="slot-spec-title">参赛候选 1（随机洗牌入槽）</span>
+              <span class="runner-avail-tag" id="spec-avail-1">检测中</span>
+            </div>
+            <div class="slot-spec-fields">
+              <div class="field-group">
+                <label class="field-label" for="spec-runner-1">执行运行器 (Runner)</label>
+                <select id="spec-runner-1" class="select-input" data-spec-index="1">
+                  <option value="codex_cli">codex_cli — Codex 自动改码验收</option>
+                  <option value="handoff_pack">handoff_pack — 桌面零 Key 交接包</option>
+                  <option value="ollama_http">ollama_http — 本机 Ollama 建议生成</option>
+                </select>
+              </div>
+              <div class="field-group">
+                <label class="field-label" for="spec-model-select-1">候选模型名称</label>
+                <select id="spec-model-select-1" class="select-input mono" data-spec-index="1"></select>
+                <input type="text" id="spec-model-custom-1" class="text-input mono input-sm" placeholder="输入自定义模型标识..." hidden />
+              </div>
+              <div class="field-group" id="spec-effort-wrap-1">
+                <label class="field-label" for="spec-effort-1">推理强度 (Reasoning Effort)</label>
+                <select id="spec-effort-1" class="select-input mono">
+                  <option value="low">low · 轻量快速</option>
+                  <option value="medium" selected>medium · 均衡推荐</option>
+                  <option value="high">high · 深度推理</option>
+                  <option value="xhigh">xhigh · 极限攻坚</option>
+                </select>
+              </div>
+            </div>
           </div>
-          <div class="field-group">
-            <label class="field-label" for="arena-model-2">参赛模型 2（随机分入匿名槽位）</label>
-            <input type="text" id="arena-model-2" class="text-input" value="gpt-6.2-sol" required />
-            <div class="quick-chips" data-fill-input="arena-model-2" id="model-presets-2"></div>
+
+          <!-- 候选配置卡 2 -->
+          <div class="slot-spec-card" id="cand-spec-card-2">
+            <div class="slot-spec-head">
+              <span class="slot-spec-title">参赛候选 2（随机洗牌入槽）</span>
+              <span class="runner-avail-tag" id="spec-avail-2">检测中</span>
+            </div>
+            <div class="slot-spec-fields">
+              <div class="field-group">
+                <label class="field-label" for="spec-runner-2">执行运行器 (Runner)</label>
+                <select id="spec-runner-2" class="select-input" data-spec-index="2">
+                  <option value="codex_cli">codex_cli — Codex 自动改码验收</option>
+                  <option value="handoff_pack" selected>handoff_pack — 桌面零 Key 交接包</option>
+                  <option value="ollama_http">ollama_http — 本机 Ollama 建议生成</option>
+                </select>
+              </div>
+              <div class="field-group">
+                <label class="field-label" for="spec-model-select-2">候选模型名称</label>
+                <select id="spec-model-select-2" class="select-input mono" data-spec-index="2"></select>
+                <input type="text" id="spec-model-custom-2" class="text-input mono input-sm" placeholder="输入自定义模型标识..." hidden />
+              </div>
+              <div class="field-group" id="spec-effort-wrap-2">
+                <label class="field-label" for="spec-effort-2">推理强度 (Reasoning Effort)</label>
+                <select id="spec-effort-2" class="select-input mono">
+                  <option value="">默认（不额外指定）</option>
+                  <option value="low">low · 轻量快速</option>
+                  <option value="medium">medium · 均衡推荐</option>
+                  <option value="high">high · 深度推理</option>
+                  <option value="xhigh">xhigh · 极限攻坚</option>
+                </select>
+              </div>
+            </div>
           </div>
+
           <div class="span-2 form-submit-row">
             <span class="blind-shield-note">
               <svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M8 1.8L13.5 4v4.2c0 3.2-2.3 5.3-5.5 6.3-3.2-1-5.5-3.1-5.5-6.3V4L8 1.8z" stroke="currentColor" stroke-width="1.4"/></svg>
-              创建后立即清空表单缓存，前端 DOM 与 API 全程不保留槽位归属映射
+              异步非阻塞提交：自动槽位后台双线程并发执行，揭晓前全链路隐藏模型名与 Runner 类型
             </span>
-            <button type="submit" class="btn btn-primary" id="btn-submit-arena">创建隔离工作区并开启盲评</button>
+            <button type="submit" class="btn btn-primary" id="btn-submit-arena">异步派发并开启盲评</button>
           </div>
         </form>
       </div>
@@ -426,6 +491,24 @@
       </div>
     </section>
   </main>
+
+  <!-- 只读建议产物与脱敏执行摘要侧滑抽屉 -->
+  <div class="drawer-backdrop" id="artifact-drawer-backdrop" hidden>
+    <aside class="artifact-drawer" role="dialog" aria-modal="true" aria-labelledby="artifact-drawer-title">
+      <div class="artifact-drawer-head">
+        <div>
+          <div class="eyebrow" id="artifact-drawer-eyebrow">CANDIDATE ARTIFACT · 只读预览</div>
+          <h3 class="panel-title" id="artifact-drawer-title">候选生成建议预览</h3>
+        </div>
+        <div class="toolbar-actions">
+          <button type="button" class="btn btn-secondary btn-xs" id="btn-copy-artifact" hidden>复制建议全文</button>
+          <button type="button" class="icon-btn" id="btn-close-artifact" aria-label="关闭预览抽屉">✕</button>
+        </div>
+      </div>
+      <div class="artifact-meta-strip" id="artifact-drawer-meta"></div>
+      <div class="artifact-drawer-body" id="artifact-drawer-body"></div>
+    </aside>
+  </div>
 
   <!-- 全局轻提示容器 -->
   <div class="toast-stack" id="toast-stack" aria-live="polite"></div>

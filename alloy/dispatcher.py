@@ -106,37 +106,44 @@ def _store_result(db, task, result):
 
 
 def _execute(db_path, run_id, slot, cancel):
-    with Storage(db_path) as db, slot_lease(db_path, run_id, slot):
-        with db.transaction():
-            claimed = db.conn.execute("""
-              UPDATE arena_candidates SET status='executing' WHERE run_id=? AND slot_label=?
-              AND status='queued' AND EXISTS (SELECT 1 FROM arena_runs WHERE id=? AND status='running')
-            """, (run_id, slot, run_id)).rowcount
-        if not claimed:
-            return
-        token = cancel_scope.set(cancel)
+    try:
+        with Storage(db_path) as db, slot_lease(db_path, run_id, slot):
+            with db.transaction():
+                claimed = db.conn.execute("""
+                  UPDATE arena_candidates SET status='executing' WHERE run_id=? AND slot_label=?
+                  AND status='queued' AND EXISTS (SELECT 1 FROM arena_runs WHERE id=? AND status='running')
+                """, (run_id, slot, run_id)).rowcount
+            if not claimed:
+                return
+            token = cancel_scope.set(cancel)
+            try:
+                task = _task(db, run_id, slot, cancel)
+                run, candidate = task.run, task.candidate
+                trees = Worktrees(run.repo_path)
+                path = trees._owned(run_id, slot, run.base_commit)
+                if path is None or not path.is_dir() or path != Path(candidate.worktree_path):
+                    raise ValueError("候选工作区无效")
+                result = RUNNERS[candidate.runner_type]().dispatch(task)
+                if _store_result(db, task, result) == "executing":
+                    snapshot = trees.collect(run_id, slot, run.base_commit, run.test_cmd)
+                    with db.transaction():
+                        _check_claim(db, run_id, slot, cancel)
+                        db.record_collection(run_id, slot, snapshot)
+            except CancelledError:
+                _fail(db, run_id, slot, "执行已取消")
+            except TimeoutError:
+                _fail(db, run_id, slot, "执行超时")
+            except Exception:
+                # 外部异常可能携带命令、提示词或认证数据，不转存异常文本。
+                _fail(db, run_id, slot, "执行或验收失败")
+            finally:
+                cancel_scope.reset(token)
+    except Exception:
         try:
-            task = _task(db, run_id, slot, cancel)
-            run, candidate = task.run, task.candidate
-            trees = Worktrees(run.repo_path)
-            path = trees._owned(run_id, slot, run.base_commit)
-            if path is None or not path.is_dir() or path != Path(candidate.worktree_path):
-                raise ValueError("候选工作区无效")
-            result = RUNNERS[candidate.runner_type]().dispatch(task)
-            if _store_result(db, task, result) == "executing":
-                snapshot = trees.collect(run_id, slot, run.base_commit, run.test_cmd)
-                with db.transaction():
-                    _check_claim(db, run_id, slot, cancel)
-                    db.record_collection(run_id, slot, snapshot)
-        except CancelledError:
-            _fail(db, run_id, slot, "执行已取消")
-        except TimeoutError:
-            _fail(db, run_id, slot, "执行超时")
+            with Storage(db_path) as fallback_db:
+                _fail(fallback_db, run_id, slot, "执行或验收失败")
         except Exception:
-            # 外部异常可能携带命令、提示词或认证数据，不转存异常文本。
-            _fail(db, run_id, slot, "执行或验收失败")
-        finally:
-            cancel_scope.reset(token)
+            pass
 
 
 class Dispatcher:
@@ -162,7 +169,10 @@ class Dispatcher:
             while True:
                 for job, (future, event) in list(active.items()):
                     if future.done():
-                        future.result()
+                        try:
+                            future.result()
+                        except Exception:
+                            pass
                         del active[job]
                     elif self.stopping.is_set() or not db.conn.execute("""
                         SELECT 1 FROM arena_candidates c JOIN arena_runs r ON r.id=c.run_id
@@ -188,12 +198,20 @@ class Dispatcher:
                 wait([f for f, _ in active.values()], timeout=0.1, return_when=FIRST_COMPLETED)
 
 
-def _reap(child):
+_WORKERS_LOCK = threading.Lock()
+_WORKERS: dict[Path, list[subprocess.Popen]] = {}
+
+
+def _reap(resolved_db: Path, child: subprocess.Popen):
     while child.poll() is None:
         try:
             child.wait(timeout=60)
         except subprocess.TimeoutExpired:
             continue
+    with _WORKERS_LOCK:
+        items = _WORKERS.get(resolved_db)
+        if items and child in items:
+            items.remove(child)
 
 
 @contextmanager
@@ -211,17 +229,43 @@ def _ownership(db_path):
 
 def start_worker(db_path):
     """先获取唯一租约再传给子进程；CLI 退出不会关闭后台任务的标准流。"""
-    with _ownership(db_path) as owner:
+    resolved = Path(db_path).resolve()
+    with _ownership(resolved) as owner:
         if owner is None:
             return
         env = {k: os.environ[k] for k in ("PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "DEVELOPER_DIR", "SDKROOT")
                if k in os.environ}
         child = subprocess.Popen(
-            [sys.executable, "-m", "alloy.dispatcher", str(db_path), str(owner.fileno())],
+            [sys.executable, "-m", "alloy.dispatcher", str(resolved), str(owner.fileno())],
             cwd=Path(__file__).resolve().parents[1], pass_fds=(owner.fileno(),),
             start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL, env=env)
-        threading.Thread(target=_reap, args=(child,), daemon=True).start()
+        with _WORKERS_LOCK:
+            _WORKERS.setdefault(resolved, []).append(child)
+        threading.Thread(target=_reap, args=(resolved, child), daemon=True).start()
+
+
+def stop_workers(db_path, *, timeout: float = 5.0) -> None:
+    """优雅终止并回收由当前进程派生的后台 Dispatcher 子进程及其线程池。"""
+    resolved = Path(db_path).resolve()
+    with _WORKERS_LOCK:
+        procs = [p for p in _WORKERS.get(resolved, []) if p.poll() is None]
+    for proc in procs:
+        try:
+            proc.terminate()
+        except ProcessLookupError:
+            pass
+    deadline = time.monotonic() + max(0.2, timeout)
+    for proc in procs:
+        remaining = max(0.05, deadline - time.monotonic())
+        try:
+            proc.wait(timeout=remaining)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+            proc.wait(timeout=2)
 
 
 def main():

@@ -74,7 +74,10 @@ class Arena:
                     file, sep, symbol = target.partition(":")
                     path = Path(file)
                     if path.is_absolute():
-                        path = path.relative_to(trees.root)
+                        resolved = path.resolve()
+                        if not resolved.is_relative_to(trees.root):
+                            raise ValueError(f"目标超出仓库：{file}")
+                        path = resolved.relative_to(trees.root)
                     rel_targets.append(str(path) + sep + symbol)
                 query = SliceRequest(candidates[0].worktree_path, rel_targets, max_chars=max_chars,
                                      token_budget=token_budget)
@@ -126,6 +129,8 @@ class Arena:
         row = self.db._one("SELECT diff_patch FROM arena_candidates WHERE run_id=? AND slot_label=?",
                            run_id, slot)
         folder = self.data / "patches" / run_id
+        if folder.resolve() != folder:
+            raise ValueError("补丁导出目录包含符号链接")
         folder.mkdir(parents=True, exist_ok=True)
         path = folder / f"{slot}.patch"
         with tempfile.NamedTemporaryFile(dir=folder, delete=False) as stream:

@@ -165,7 +165,7 @@ class Storage:
         rows = self.conn.execute("SELECT model_name,runner_type,reasoning_effort FROM arena_candidates WHERE run_id=?",
                                  (run_id,))
         keywords = {"codex_cli", "ollama_http", "handoff_pack", "codex", "ollama", "openai",
-                    "gemini", "antigravity", "gpt", "qwen", "codexcli"}
+                    "gemini", "antigravity", "gpt", "qwen", "codexcli", "claude", "anthropic", "deepseek", "llama"}
         names = sorted(keywords | {name for row in rows for name in row if name}, key=len, reverse=True)
         return re.compile("|".join(map(re.escape, names)) + r"|\bcli\b", re.IGNORECASE)
 

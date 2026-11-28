@@ -62,15 +62,20 @@ alloy/
 
 服务默认监听 `http://127.0.0.1:8788`：
 
-- `GET /api/health`：返回服务状态、本机工具链探测结果（`codex_cli`、`ollama_http`、已安装 Ollama 模型列表）。
+- `GET /api/health`：返回服务状态、本机工具链探测结果（`codex_cli`、`ollama_http`、已安装 Ollama 模型列表与 `handoff_pack` 目录）。
+- `GET /api/repo/inspect?repo=...`：只读扫描指定 Git 仓库内 Python 文件与 AST 类/函数符号列表。
 - `POST /api/slice`：执行 AST 切片，返回切片内容、文件清单、Token 压缩比并落库。
-- `GET /api/slices`：历史切片列表。
-- `POST /api/arena/runs`：新建盲评任务（自动建 Worktree、按 Runner 类型触发自动执行或生成 `handoff_pack`）。
-- `GET /api/arena/runs` / `GET /api/arena/runs/{run_id}`：查询盲评任务详情（未揭晓时强制脱敏 `model_name` 与 `runner_type`）。
-- `POST /api/arena/runs/{run_id}/candidates/{slot}/collect`：针对 `handoff_pack` 槽位回收 Worktree 改动并跑统一验收测试。
+- `GET /api/slices` / `GET /api/slices/{slice_id}`：查询历史切片列表与单条切片详情。
+- `POST /api/arena/runs`：新建盲评任务（支持 `models` 或 `slot_specs` 双槽位配置，异步非阻塞入队并返回 `201`）。
+- `GET /api/arena/runs` / `GET /api/arena/runs/{run_id}`（及 `/status` 别名）：查询盲评任务列表与实时进度（未揭晓时强制脱敏 `model_name`、`runner_type` 与 `reasoning_effort`）。
+- `GET /api/arena/runs/{run_id}/candidates/{slot}/artifact`：只读预览候选生成的建议产物（如 `ollama_http` 输出）与验收摘要；未揭晓时自动遮盖产物文本中的身份字样并隐藏原始 `runner_stdout/stderr`，揭晓后返回完整执行报告。
+- `POST /api/arena/runs/{run_id}/candidates/{slot}/collect`：针对 `awaiting_handoff` / `evaluated` 槽位回收 Worktree 改动并跑统一验收测试。
+- `POST /api/arena/runs/{run_id}/cancel`：停止单轮后台自动任务，保留临时 Worktree 与已生成结果。
 - `POST /api/arena/runs/{run_id}/decide`：提交盲选胜者（或平局/均放弃）、写入账本并揭晓真实模型归属。
+- `GET /api/arena/runs/{run_id}/patch`：揭晓后下载胜者 Unified Diff `.patch` 补丁文件。
 - `POST /api/arena/runs/{run_id}/cleanup`：安全清理该轮临时 Worktree 与分支。
 - `GET /api/ledger/summary`：按模型与任务类别聚合一次通过率、胜率、平均耗时、累计省下的 Token 与估算成本。
+- **全路由安全门禁**：所有 `/api/*` 请求校验回环 `Host` 头（防御 DNS Rebinding），所有 `POST` 写操作校验同源 `Origin` 与 `Sec-Fetch-Site`（防御跨站 CSRF），未揭晓轮次的错误响应同步执行身份词脱敏。
 
 ## 4. 核心引擎已实现的对接契约（feat/core-engine）
 
