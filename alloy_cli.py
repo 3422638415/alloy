@@ -5,12 +5,14 @@ import json
 import shlex
 import sqlite3
 import sys
+from contextlib import nullcontext
 from pathlib import Path
 
 from alloy import runners
 from alloy.arena import Arena, SLOTS
 from alloy.memory import MemoryStore
 from alloy.models import EFFORTS, FACT_CATEGORIES, SliceRequest, SlotSpec
+from alloy.router import ModelRouter, WEIGHTS
 from alloy.pipeline import Pipeline
 from alloy.pipeline_models import template
 from alloy.server import serve_forever
@@ -104,6 +106,9 @@ def arguments():
     mem_prune.add_argument("fact_id", help="记忆标识")
     ledger = groups.add_parser("ledger", help="查询效能账本").add_subparsers(dest="action", required=True)
     ledger.add_parser("summary", help="按模型与任务类别汇总")
+    recommend = ledger.add_parser("recommend", help="按已揭晓账本推荐主力与探索挑战者")
+    recommend.add_argument("--category", help="任务类别，默认使用全部类别")
+    recommend.add_argument("--bias", choices=tuple(WEIGHTS), default="balanced", help="评分偏好")
     ledger_stats = ledger.add_parser("stats", help="按类别与模型输出路由置信统计")
     ledger_stats.add_argument("--category", help="可选按任务类别过滤")
     runs = groups.add_parser("run", help="运行有预算的条件流水线").add_subparsers(dest="action", required=True)
@@ -191,6 +196,8 @@ def dispatch(args, db):
             return result
         return store.prune(args.fact_id)
     if args.command == "ledger":
+        if args.action == "recommend":
+            return ModelRouter(db).recommend(args.category, bias=args.bias)
         if args.action == "stats":
             return db.route_stats(task_category=args.category)
         return db.ledger_summary()
@@ -219,7 +226,12 @@ def main(argv=None):
     try:
         if args.command == "serve":
             return serve_forever(host=args.host, port=args.port, data_dir=args.data_dir)
-        with Storage(args.data_dir / "alloy.db") as db:
+        path = args.data_dir / "alloy.db"
+        if args.command == "ledger" and args.action == "recommend":
+            connection = Storage(path, readonly=True) if path.exists() else nullcontext(None)
+        else:
+            connection = Storage(path)
+        with connection as db:
             print(json.dumps(dispatch(args, db), ensure_ascii=False, indent=2))
     except (ValueError, OSError, sqlite3.Error) as exc:
         print(f"操作失败：{exc}", file=sys.stderr)

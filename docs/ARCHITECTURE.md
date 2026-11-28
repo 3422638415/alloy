@@ -387,3 +387,62 @@ SQLite 在初始化文件锁与显式事务内平滑迁移新增第 8 张表 `em
   python3 alloy_cli.py ledger stats [--category 修复]
   ./start.command   # 仅监听 127.0.0.1:8788，自动探测端口并在浏览器打开控制台
   ```
+
+## 9. v1.0 自适应模型与推理强度路由
+
+### 9.1 观测范围与评分
+
+`ModelRouter(db).recommend(task_category=None, *, bias="balanced", available_runners=None)` 用一条只读 SQL 获取一致的已揭晓账本快照。轮次必须满足 `revealed=1`。用 `(run_id, candidate_id)` 关联到真实槽位，按 `(runner_type, model_name, reasoning_effort)` 推荐。旧记录的空强度表示运行器默认值。类别空缺时统计全部任务，指定类别时保留同模型跨类别的历史作为先验。
+
+每个候选每轮贡献一个观测。胜、平、负、丢弃的奖励分别为 **1、0.5、0、0**，丢弃按一次完整失败计入分母。令当前格子有 `n` 条、奖励和为 `s`。同运行器同模型的其他记录划为两个互斥集合，同强度其他类别有 `h` 条、奖励和为 `u`，其余强度所有类别有 `g` 条、奖励和为 `v`。
+
+```text
+a = 8 / (8 + h)                  b = 4 / (4 + g)
+P = (4 + s + a·u + b·v) / (8 + n + a·h + b·g)
+p = s / n                        z = 1.96
+L = (p + z²/(2n) − z·√((p(1−p) + z²/(4n))/n)) / (1 + z²/n)
+Q = 0.8·P + 0.2·L
+```
+
+`P` 是采用折扣历史计数的 Beta 后验均值。对称基础先验为 Beta(4,4)，两个历史层分别最多贡献 8 和 4 个等效观测。一次通过率 `F` 用同一公式，以首次通过标记替换胜负奖励。Wilson 下界 `L` 只用当前格子的观测，空格子取 0。平局采用半分奖励，Wilson 值在此用于保守排序；历史配对、任务难度和人工选择都会影响结果，界面应以样本数说明证据强弱。仅有一胜且没有其他历史时，`P=5/9`。
+
+延迟、Token 和估算美元费用分别使用锚点 **10000 ms、2000 token、0.02 USD**。一项指标有 `m` 个实测值、均值为 `x`、锚点为 `k` 时，效率为 `(3·prior + m/(1+x/k))/(3+m)`。未知值不进入均值；缺失时效率取先验，默认先验为 0.5，本机 Ollama 的费用先验为 1。账本中未知时长的占位 0 不参与延迟统计。零费用和零 Token 属于有效测量。令 `D` 为延迟效率，`R` 为 Token 效率与费用效率的算术平均。
+
+| bias | Q 胜率 | F 首次通过 | D 延迟 | R 资源 |
+| --- | ---: | ---: | ---: | ---: |
+| balanced | 0.38 | 0.24 | 0.20 | 0.18 |
+| quality | 0.65 | 0.31 | 0.02 | 0.02 |
+| speed | 0.04 | 0.03 | 0.92 | 0.01 |
+| low_cost | 0.04 | 0.03 | 0.01 | 0.92 |
+
+主力取四项加权和 `score` 最大者。同分优先当前样本数，再按运行器、模型名和强度字典序。令 `N` 为当前任务范围内所有可用候选样本数之和。挑战者从其余候选中取 `score + sqrt(2·ln(2+N)/(1+n))` 最大者。该 UCB 式探索奖励只用于选择下一轮对手。置信分档沿用第 8 节的计数阈值 3 与 10；主力或挑战者少于 3 条，或没有可用候选时，提示探索。
+
+### 9.2 可用性、降级与只读 CLI
+
+默认探测只读 Codex 版本和本机 Ollama 模型目录。Codex 目录提供初始候选，已揭晓的自定义 Codex 模型也可参与。Ollama 候选须在已安装目录中；优先使用模型能力信息，能力缺失时过滤常见嵌入模型名。人工交接从已揭晓账本取名，冷启动提供项目示例配置 `gemini-4-carbon`，实际桌面模型由操作者确认。
+
+调用方可注入 `available_runners` 探测快照，如 `{"ollama_http":{"available":true,"models":["qwen3.5:9b"]},"handoff_pack":{"available":false}}`。缺省后端在显式快照中视为不可用。也接受可用后端名称集合或布尔映射，这两种形式用历史候选；提供 Ollama 的空 `models` 列表则表示没有已安装模型。未提供快照时，自动后端离线可回退到人工交接；显式空快照返回空推荐。
+
+```sh
+python3 alloy_cli.py ledger recommend --category 修复 --bias quality
+```
+
+CLI 对已有数据库使用 SQLite 只读连接，缺少数据库时直接生成冷启动结果。本查询不创建轮次、不启动测试、不调用推理。
+
+### 9.3 Carbon 的 HTTP 挂载契约
+
+建议将 `GET /api/ledger/recommend?category=修复&bias=quality` 映射到上述 Python 方法。HTTP 挂载由 Carbon 负责。缺省偏好为 `balanced`；无候选仍应返回 200，非法偏好映射为 400。每个请求使用独立数据库连接，可复用已取得的探测快照。
+
+| JSON 字段 | 类型和含义 |
+| --- | --- |
+| `task_category`, `bias` | 请求范围（字符串或 null）和实际偏好 |
+| `recommended`, `challenger` | 完整候选对象或 null；最多一个候选时挑战者为空 |
+| `candidates`, `exploration_recommended`, `rationale` | 全部可用候选按主力分降序、探索提示布尔值、中文说明 |
+| `runner_type`, `model_name`, `reasoning_effort` | 可复制为 Arena 的一个 `slot_specs` 元素。保留空强度 null |
+| `score`, `win_rate`, `wilson_win_low`, `first_pass_rate` | 综合分、平滑奖励胜率、当前格子 Wilson 下界、平滑首次通过率，均在 [0,1] |
+| `ucb_bonus`, `latency_efficiency`, `resource_efficiency` | 探索加分（可超过 1）、用于评分的延迟和资源效率 |
+| `avg_duration_ms`, `avg_tokens`, `avg_est_cost_usd` | 当前格子的实测算术均值，无有效测量为 null |
+| `duration_samples`, `token_samples`, `cost_samples` | 上述各项均值的有效观测数 |
+| `sample_count`, `global_model_count`, `confidence_tier` | 当前格子数、同运行器同模型全部强度与类别的记录数、计数分档 `insufficient / preliminary / reliable` |
+
+卡片可直接显示主力、挑战者及各自样本数；无观测的均值显示“暂无实测”。发起盲评时仅发送两个候选的运行器、模型名和推理强度，由 Arena 再次洗牌分配匿名槽位。

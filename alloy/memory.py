@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import re
+import unicodedata
 from pathlib import Path
 
 from .embeddings import hybrid_rank
@@ -59,9 +60,9 @@ _PRIVACY_MARKER_RE = re.compile(
 
 _TILDE_PATH_RE = re.compile(r"~/[^\s'\"`,;)}\]]+")
 _ABS_POSIX_PATH_RE = re.compile(
-    r"(?<![A-Za-z0-9_.-])/(?:Users|home|root|etc|private|var|Library|Volumes)/[^\s'\"`,;)}\]]+"
+    r"(?i)(?<![A-Za-z0-9_.-])/(?:Users|home|root|etc|private|var|Library|Volumes)/[^\s'\"`,;)}\]]+"
 )
-_ABS_WIN_PATH_RE = re.compile(r"\b[A-Za-z]:\\(?:Users|Windows|ProgramData)\\[^\s'\"`,;)}\]]+")
+_ABS_WIN_PATH_RE = re.compile(r"(?i)\b[A-Za-z]:\\(?:Users|Windows|ProgramData)\\[^\s'\"`,;)}\]]+")
 
 _ENV_SECRET_NAME_RE = re.compile(r"(?:KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIAL|AUTH)", re.IGNORECASE)
 
@@ -113,13 +114,17 @@ def _sensitive_env_values() -> list[str]:
     return sorted(set(values), key=len, reverse=True)
 
 
+def _canonical_text(text: str) -> str:
+    return "".join(ch for ch in unicodedata.normalize("NFKC", text) if unicodedata.category(ch) != "Cf")
+
+
 def sanitize_fact_text(text: str, repo_path: Path | str | None = None) -> tuple[str, bool]:
     """脱敏密钥形态、环境变量凭据与仓库外绝对隐私路径，返回 (脱敏文本, 是否命中敏感内容)。"""
     if not text:
         return "", False
     root = Path(repo_path).resolve() if repo_path else None
     redacted = False
-    out = text
+    out = _canonical_text(text)
 
     # 1. 私钥与固定前缀密钥
     out, n = _PRIVATE_KEY_BLOCK_RE.subn(_SECRET_REPLACEMENT, out)
@@ -177,7 +182,9 @@ def has_prompt_injection(text: str) -> bool:
         return False
     if any(ord(ch) < 32 and ch not in ("\n", "\r", "\t") for ch in text):
         return True
-    return bool(_PROMPT_INJECTION_RE.search(text))
+    normalized = _canonical_text(text)
+    return bool(_PROMPT_INJECTION_RE.search(normalized)
+                or _PROMPT_INJECTION_RE.search(re.sub(r"[\r\n]+[ \t]*", "", normalized)))
 
 
 def _is_purely_sensitive_text(text: str) -> bool:
@@ -549,7 +556,7 @@ class MemoryStore:
     ) -> dict:
         """强制经过敏感信息拦截、提示词注入检测与脱敏后，按 repo_path + key 去重覆盖落库。"""
         root = self._norm_repo(repo_path)
-        if has_prompt_injection(key) or has_prompt_injection(summary):
+        if any(has_prompt_injection(value) for value in (key, summary, source_ref)):
             raise ValueError("记忆内容疑似包含提示词注入或控制指令，已拦截")
         clean_key, key_hit = sanitize_fact_text(key, root)
         if key_hit:
@@ -663,6 +670,9 @@ class MemoryStore:
             ).decode("utf-8", errors="replace")
             source_ref = f"commit:{full_hash[:12]}"
 
+        if has_prompt_injection(source_ref or ""):
+            raise ValueError("记忆来源包含控制指令")
+        source_ref, ref_hit = sanitize_fact_text(source_ref or "diff", root)
         facts, redacted_count, skipped = extract_facts_by_rules(
             root,
             diff_text=diff_text or "",
@@ -673,6 +683,7 @@ class MemoryStore:
             failure_hints=failure_hints,
         )
         warnings: list[str] = []
+        redacted_count += int(ref_hit)
         ollama_used = False
         if use_ollama:
             extra, extra_redacted, extra_skipped, warn = _enhance_with_ollama(

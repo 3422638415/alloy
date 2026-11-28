@@ -712,11 +712,18 @@ class MultiLangSource:
         self.text = text
         self.family = family
         self.lines = text.splitlines(keepends=True)
-        self.masked = mask_source(text, family)
         self.starts = _line_starts(text)
-        self.pairs, self.balanced = _brace_pairs(self.masked)
         self.defs: dict[tuple[str, ...], SymbolDef] = {}
-        self.imports: set[str] = self._extract_imports()
+        self.imports: set[str] = set()
+        # 压缩产物仍可按文件切片；避免对巨型单行执行声明与调用点正则。
+        if any(len(line) > 16384 for line in self.lines):
+            self.masked = ""
+            self.pairs, self.balanced = {}, False
+            self.error = f"{path}：单行超过 16384 字符，仅提供预算内原文"
+            return
+        self.masked = mask_source(text, family)
+        self.pairs, self.balanced = _brace_pairs(self.masked)
+        self.imports = self._extract_imports()
         self.error = None if self.balanced else f"{path}：花括号未完全平衡，按尽力模式切片"
         self._scan_scope(0, len(self.masked), (), None)
 
@@ -741,7 +748,10 @@ class MultiLangSource:
         elif existing.kind == "extension" and sym.kind != "extension":
             self.defs[scope] = sym
 
-    def _scan_scope(self, start: int, end: int, scope: tuple[str, ...], container_kind: str | None) -> None:
+    def _scan_scope(self, start: int, end: int, scope: tuple[str, ...], container_kind: str | None, depth: int = 0) -> None:
+        if depth >= 64:
+            self.error = f"{self.path}：作用域嵌套超过 64 层，已省略深层符号"
+            return
         i = start
         seg_start = start
         paren_depth = 0
@@ -799,7 +809,7 @@ class MultiLangSource:
                         kind, name, should_recurse = matched
                         if kind == "namespace" and not name:
                             # 匿名 namespace 直接透传当前作用域递归
-                            self._scan_scope(i + 1, close, scope, "namespace")
+                            self._scan_scope(i + 1, close, scope, "namespace", depth + 1)
                         else:
                             if self.family == "c_cpp":
                                 sym_scope = _merge_qualified_scope(scope, name)
@@ -826,7 +836,7 @@ class MultiLangSource:
                                 SymbolDef(sym_scope, kind, s_line, e_line, sig, i, block_end + 1),
                             )
                             if should_recurse:
-                                self._scan_scope(i + 1, close, sym_scope, kind)
+                                self._scan_scope(i + 1, close, sym_scope, kind, depth + 1)
                     i = close + 1
                     seg_start = i
                     continue

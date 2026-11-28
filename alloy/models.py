@@ -71,6 +71,8 @@ class SlicePack(JsonModel):
 RunState = Literal["created", "running", "queued", "executing", "awaiting_handoff", "failed",
                    "evaluated", "decided", "cancelling", "cleaned"]
 
+MAX_EMBED_DIM = 16384
+
 EFFORTS = {"minimal", "low", "medium", "high", "xhigh"}
 
 
