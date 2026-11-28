@@ -22,10 +22,15 @@ from urllib.parse import parse_qs, unquote, urlparse
 from . import runners as runners_pkg
 from .arena import Arena, SLOTS
 from .dispatcher import stop_workers
-from .models import EFFORTS, Section, SliceRequest, SlotSpec
+from .lang_slicers import LANG_FAMILIES
+from .memory import MemoryStore
+from .models import EFFORTS, FACT_CATEGORIES, Section, SliceRequest, SlotSpec
+from .pipeline import Pipeline
+from .pipeline_models import template as pipeline_template
 from .process import git, repo_root
-from .slicer import DEFINITIONS, first_line, load_sources, build_slice
+from .slicer import DEFINITIONS, first_line, load_multilang_sources, load_sources, build_slice
 from .storage import DATA_DIR, Storage
+from .worktree import safe_child_path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 WEB_DIR = PROJECT_ROOT / "web"
@@ -45,16 +50,26 @@ MIME_TYPES = {
     ".txt": "text/plain; charset=utf-8",
 }
 
-NOT_FOUND_MESSAGES = {"未找到指定记录"}
+NOT_FOUND_MESSAGES = {"未找到指定记录", "未找到指定项目记忆"}
 CONFLICT_SUBSTRINGS = (
     "正在执行其他操作",
     "状态不允许回收",
     "已经揭晓",
+    "尚未揭晓",
     "请先回收并验收全部候选",
     "已被占用",
     "请先清理工作区",
     "不能作为胜者",
     "任务正在停止",
+    "未提交修改",
+    "存在冲突",
+    "无法干净应用",
+    "三方应用补丁失败",
+    "只读审查期间工作区已改变",
+    "节点序号已改变",
+    "仅可恢复",
+    "仅支持从已揭晓",
+    "仅支持从已完成",
 )
 
 
@@ -98,12 +113,28 @@ def default_probe_runners(data_dir: Path) -> dict[str, Any]:
     }
 
 
+def _file_lang_badge(path: str) -> str:
+    ext = Path(path).suffix.lower()
+    if ext == ".py":
+        return "Py"
+    if ext in (".ts", ".tsx"):
+        return "TS"
+    if ext in (".js", ".jsx", ".mjs"):
+        return "JS"
+    if ext == ".swift":
+        return "Swift"
+    if ext in (".c", ".cc", ".cpp", ".h", ".hpp"):
+        return "C++"
+    return "Code"
+
+
 def _summarize_slice_dict(data: dict[str, Any]) -> dict[str, Any]:
-    """补充切片 Markdown 全文与文件依赖标签清单，便于前端与 API 客户端直接使用。"""
+    """补充切片 Markdown 全文、多语言文件标签清单与命中的项目记忆条目。"""
     enriched = dict(data)
     raw_sections = enriched.get("sections") or []
     section_objs: list[Section] = []
     file_map: dict[str, dict[str, Any]] = {}
+    memory_hits: list[dict[str, str]] = []
     for item in raw_sections:
         if not isinstance(item, dict):
             continue
@@ -115,12 +146,27 @@ def _summarize_slice_dict(data: dict[str, Any]) -> dict[str, Any]:
             end_line=item.get("end_line"),
         )
         section_objs.append(sec)
+        if sec.kind == "memory":
+            for line in sec.text.splitlines():
+                m = re.match(r"^-\s*\[([a-z_]+)\]\s*([^:]+):\s*(.+)$", line.strip())
+                if m:
+                    memory_hits.append({
+                        "category": m.group(1),
+                        "key": m.group(2).strip(),
+                        "summary": m.group(3).strip(),
+                    })
+            continue
         if sec.kind in ("stack", "history"):
             continue
         file_path = sec.source.partition(":")[0].strip()
         if not file_path:
             continue
-        entry = file_map.setdefault(file_path, {"path": file_path, "kinds": [], "symbols": []})
+        entry = file_map.setdefault(file_path, {
+            "path": file_path,
+            "language": _file_lang_badge(file_path),
+            "kinds": [],
+            "symbols": [],
+        })
         if sec.kind not in entry["kinds"]:
             entry["kinds"].append(sec.kind)
         _, sep, sym = sec.source.partition(":")
@@ -128,6 +174,7 @@ def _summarize_slice_dict(data: dict[str, Any]) -> dict[str, Any]:
             entry["symbols"].append(sym)
     enriched["markdown"] = "\n\n".join(s.header() + s.text for s in section_objs)
     enriched["files"] = list(file_map.values())
+    enriched["memory_hits"] = memory_hits
     return enriched
 
 
@@ -265,10 +312,15 @@ def _aggregate_ledger(all_rows: list[dict[str, Any]], category: str | None) -> d
 
 def _inspect_repository(repo_path: str) -> dict[str, Any]:
     root = repo_root(repo_path)
-    sources, warnings = load_sources(root)
+    py_sources, warnings = load_sources(root)
+    ml_sources, ml_warnings = load_multilang_sources(root, set(LANG_FAMILIES.values()))
+    warnings.extend(ml_warnings)
+
     files_info: list[dict[str, Any]] = []
     symbol_count = 0
-    for rel, src in sorted(sources.items()):
+    language_counts: dict[str, int] = {}
+
+    for rel, src in sorted(py_sources.items()):
         symbols: list[dict[str, Any]] = []
         for scope, node in src.defs.items():
             if not isinstance(node, DEFINITIONS):
@@ -284,12 +336,41 @@ def _inspect_repository(repo_path: str) -> dict[str, Any]:
             })
         symbols.sort(key=lambda item: (item["start_line"], item["name"]))
         symbol_count += len(symbols)
+        lang = _file_lang_badge(rel)
+        language_counts[lang] = language_counts.get(lang, 0) + 1
         files_info.append({
             "path": rel,
+            "language": lang,
             "lines": len(src.lines),
             "chars": len(src.text),
             "symbols": symbols,
         })
+
+    for rel, msrc in sorted(ml_sources.items()):
+        symbols = []
+        sep = "::" if msrc.family == "c_cpp" else "."
+        for scope, sdef in msrc.defs.items():
+            qualname = sep.join(scope)
+            symbols.append({
+                "name": qualname,
+                "target": f"{rel}:{qualname}",
+                "kind": sdef.kind,
+                "start_line": sdef.start_line,
+                "end_line": sdef.end_line,
+            })
+        symbols.sort(key=lambda item: (item["start_line"], item["name"]))
+        symbol_count += len(symbols)
+        lang = _file_lang_badge(rel)
+        language_counts[lang] = language_counts.get(lang, 0) + 1
+        files_info.append({
+            "path": rel,
+            "language": lang,
+            "lines": len(msrc.lines),
+            "chars": len(msrc.text),
+            "symbols": symbols,
+        })
+
+    files_info.sort(key=lambda item: item["path"])
     branch = ""
     head = ""
     try:
@@ -301,11 +382,33 @@ def _inspect_repository(repo_path: str) -> dict[str, Any]:
         "repo_path": str(root),
         "branch": branch,
         "head": head,
-        "python_file_count": len(files_info),
+        "python_file_count": len(py_sources),
+        "source_file_count": len(files_info),
+        "language_counts": language_counts,
         "symbol_count": symbol_count,
         "files": files_info,
         "warnings": warnings,
     }
+
+
+def _list_pipelines(db: Storage) -> list[dict[str, Any]]:
+    pipe = Pipeline(db)
+    ids = [r["id"] for r in db.conn.execute("SELECT id FROM pipeline_runs ORDER BY created_at DESC, id ASC")]
+    items: list[dict[str, Any]] = []
+    for pid in ids:
+        try:
+            row = pipe._row(pid)
+            pipe._expire(row)
+            row = pipe._row(pid)
+            for key in ("definition", "targets", "test_cmd", "retries"):
+                row[key] = json.loads(row[key])
+            row.pop("context", None)
+            row["cleaned"] = bool(row["cleaned"])
+            row["est_cost_usd"] = row["cost_micros"] / 1_000_000
+            items.append(row)
+        except Exception:
+            continue
+    return items
 
 
 def _require_dict(payload: Any) -> dict[str, Any]:
@@ -426,7 +529,8 @@ class AlloyHTTPServer(ThreadingHTTPServer):
         self._probe_fn = health_probe or default_probe_runners
         self._dispatch_lock = threading.Lock()
         self._closing = False
-        self._owned_runs = set()
+        self._owned_runs: set[str] = set()
+        self._owned_pipelines: set[str] = set()
         self._health_lock = threading.Lock()
         self._health_cache: tuple[float, dict[str, Any]] | None = None
 
@@ -439,22 +543,46 @@ class AlloyHTTPServer(ThreadingHTTPServer):
                 self._owned_runs.add(result["id"])
             return result
 
+    def create_pipeline(self, db, *args, **kwargs):
+        with self._dispatch_lock:
+            if self._closing:
+                raise ApiError(HTTPStatus.SERVICE_UNAVAILABLE, "stopping", "服务正在停止")
+            result = Pipeline(db).create(*args, **kwargs)
+            if result["status"] in ("initializing", "queued", "running"):
+                self._owned_pipelines.add(result["id"])
+            return result
+
     def track_run_state(self, run_id: str, status: str) -> None:
         if status != "running":
             with self._dispatch_lock:
                 self._owned_runs.discard(run_id)
 
+    def track_pipeline_state(self, pipe_id: str, status: str) -> None:
+        with self._dispatch_lock:
+            if status in ("initializing", "queued", "running"):
+                if not self._closing:
+                    self._owned_pipelines.add(pipe_id)
+            else:
+                self._owned_pipelines.discard(pipe_id)
+
     def server_close(self):
         super().server_close()
         with self._dispatch_lock:
             self._closing = True
-            issued, self._owned_runs = self._owned_runs, set()
-        if issued and self.db_path.is_file():
+            issued_runs, self._owned_runs = self._owned_runs, set()
+            issued_pipes, self._owned_pipelines = self._owned_pipelines, set()
+        if (issued_runs or issued_pipes) and self.db_path.is_file():
             try:
                 with Storage(self.db_path) as db:
-                    for rid in issued:
+                    for rid in issued_runs:
                         if db.conn.execute("SELECT 1 FROM arena_runs WHERE id=? AND status='running'", (rid,)).fetchone():
                             Arena(db).cancel(rid)
+                    for pid in issued_pipes:
+                        if db.conn.execute(
+                            "SELECT 1 FROM pipeline_runs WHERE id=? AND status IN ('initializing','queued','running')",
+                            (pid,),
+                        ).fetchone():
+                            Pipeline(db).cancel(pid)
             except Exception:
                 pass
         stop_workers(self.db_path, timeout=5.0)
@@ -583,7 +711,7 @@ class AlloyRequestHandler(BaseHTTPRequestHandler):
         host_header = (self.headers.get("Host") or "").strip().lower()
         if host_header not in allowed_hosts:
             raise ApiError(HTTPStatus.FORBIDDEN, "invalid_host", "拒绝非本机回环 Host 请求")
-        if method == "POST":
+        if method not in ("GET", "HEAD"):
             origin = self.headers.get("Origin")
             if origin is not None and origin.strip().lower() != f"http://{host_header}":
                 raise ApiError(HTTPStatus.FORBIDDEN, "invalid_origin", "拒绝跨源写操作请求")
@@ -647,7 +775,7 @@ class AlloyRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.OK, {
                 "status": "ok",
                 "service": "alloy",
-                "version": "0.1.0",
+                "version": "0.2.0",
                 "host": host,
                 "port": port,
                 "default_repo": str(PROJECT_ROOT),
@@ -659,7 +787,8 @@ class AlloyRequestHandler(BaseHTTPRequestHandler):
         if clean_path == "/api/repo/inspect":
             if method != "GET":
                 raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method_not_allowed", "仅支持 GET /api/repo/inspect")
-            target_repo = query.get("repo", [str(PROJECT_ROOT)])[0].strip() or str(PROJECT_ROOT)
+            raw_repo = (query.get("repo") or query.get("path") or [str(PROJECT_ROOT)])[0]
+            target_repo = raw_repo.strip() or str(PROJECT_ROOT)
             self._send_json(HTTPStatus.OK, _inspect_repository(target_repo))
             return
 
@@ -674,6 +803,9 @@ class AlloyRequestHandler(BaseHTTPRequestHandler):
                 error_stack = ""
             if not isinstance(error_stack, str):
                 raise ApiError(HTTPStatus.BAD_REQUEST, "bad_request", "报错堆栈必须是字符串")
+            include_memory = body.get("include_memory", False)
+            if not isinstance(include_memory, bool):
+                raise ApiError(HTTPStatus.BAD_REQUEST, "bad_request", "include_memory 必须是布尔值")
             max_chars = _require_int(body, "max_chars", label="字符预算", default=32000, minimum=1, maximum=500000)
             token_budget = _require_int(body, "token_budget", label="Token 预算", default=8000, minimum=1, maximum=125000)
             req = SliceRequest(
@@ -682,9 +814,10 @@ class AlloyRequestHandler(BaseHTTPRequestHandler):
                 error_stack=error_stack,
                 max_chars=max_chars,
                 token_budget=token_budget,
+                include_memory=include_memory,
             )
-            pack = build_slice(req)
             with Storage(self.server.db_path) as db:
+                pack = build_slice(req, storage=db)
                 db.save_slice(pack)
             self._send_json(HTTPStatus.CREATED, _summarize_slice_dict(pack.to_dict()))
             return
@@ -874,6 +1007,20 @@ class AlloyRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.OK, detail)
             return
 
+        apply_match = re.fullmatch(r"/api/arena/runs/([0-9a-f]{32})/apply", clean_path)
+        if apply_match:
+            if method != "POST":
+                raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method_not_allowed", "仅支持 POST 预检或应用胜者补丁")
+            run_id = apply_match.group(1)
+            body = self._read_json_body(allow_empty=True)
+            dry_run = body.get("dry_run", True)
+            if not isinstance(dry_run, bool):
+                raise ApiError(HTTPStatus.BAD_REQUEST, "bad_request", "dry_run 必须是布尔值")
+            with Storage(self.server.db_path) as db:
+                applied = Arena(db).apply_winner_patch(run_id, dry_run=dry_run)
+            self._send_json(HTTPStatus.OK, applied)
+            return
+
         patch_match = re.fullmatch(r"/api/arena/runs/([0-9a-f]{32})/patch", clean_path)
         if patch_match:
             if method != "GET":
@@ -886,7 +1033,7 @@ class AlloyRequestHandler(BaseHTTPRequestHandler):
                 winner = run_info.get("winner_slot")
                 if winner not in SLOTS:
                     raise ApiError(HTTPStatus.BAD_REQUEST, "bad_request", "本轮无单槽胜者，没有可导出的补丁")
-                patch_file = db.path.parent / "patches" / run_id / f"{winner}.patch"
+                patch_file = safe_child_path(db.path.parent, "patches", run_id, f"{winner}.patch", label="补丁导出目录")
                 if patch_file.is_file():
                     raw_patch = patch_file.read_bytes()
                 else:
@@ -902,6 +1049,179 @@ class AlloyRequestHandler(BaseHTTPRequestHandler):
                     "Content-Disposition": f'attachment; filename="{filename}"',
                 },
             )
+            return
+
+        if clean_path == "/api/pipelines/template":
+            if method != "GET":
+                raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method_not_allowed", "仅支持 GET /api/pipelines/template")
+            self._send_json(HTTPStatus.OK, {"template": pipeline_template()})
+            return
+
+        if clean_path == "/api/pipelines":
+            if method == "GET":
+                with Storage(self.server.db_path) as db:
+                    items = _list_pipelines(db)
+                self._send_json(HTTPStatus.OK, {"pipelines": items})
+                return
+            if method == "POST":
+                body = self._read_json_body()
+                repo_path = _require_str(body, "repo_path", label="仓库路径")
+                targets = _require_str_list(body, "targets", label="切片目标")
+                task_text = _require_str(body, "task", "prompt", label="任务说明")
+                if "test_cmd" not in body:
+                    raise ApiError(HTTPStatus.BAD_REQUEST, "bad_request", "缺少必填字段：验收命令")
+                test_cmd = _parse_test_cmd(body["test_cmd"])
+                definition = body.get("definition")
+                if definition is not None and not isinstance(definition, dict):
+                    raise ApiError(HTTPStatus.BAD_REQUEST, "bad_request", "definition 必须是 JSON 对象")
+                with Storage(self.server.db_path) as db:
+                    created = self.server.create_pipeline(db, repo_path, targets, task_text, test_cmd, definition)
+                self._send_json(HTTPStatus.CREATED, created)
+                return
+            raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method_not_allowed", "仅支持 GET/POST /api/pipelines")
+
+        pipe_match = re.fullmatch(r"/api/pipelines/([0-9a-f]{32})", clean_path)
+        if pipe_match:
+            if method != "GET":
+                raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method_not_allowed", "仅支持 GET /api/pipelines/{id}")
+            pipe_id = pipe_match.group(1)
+            step_param = query.get("step", [None])[0]
+            step_no: int | None = None
+            if step_param is not None:
+                try:
+                    step_no = int(step_param)
+                except ValueError as exc:
+                    raise ApiError(HTTPStatus.BAD_REQUEST, "bad_request", "step 参数必须是正整数") from exc
+                if step_no < 1:
+                    raise ApiError(HTTPStatus.BAD_REQUEST, "bad_request", "step 参数必须是正整数")
+            with Storage(self.server.db_path) as db:
+                detail = Pipeline(db).status(pipe_id, step=step_no)
+            self.server.track_pipeline_state(pipe_id, detail["status"])
+            self._send_json(HTTPStatus.OK, detail)
+            return
+
+        pipe_resume_match = re.fullmatch(r"/api/pipelines/([0-9a-f]{32})/resume", clean_path)
+        if pipe_resume_match:
+            if method != "POST":
+                raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method_not_allowed", "仅支持 POST 恢复流水线")
+            pipe_id = pipe_resume_match.group(1)
+            body = self._read_json_body(allow_empty=True)
+            step_val = body.get("step", body.get("expected_step"))
+            if step_val is not None and (isinstance(step_val, bool) or not isinstance(step_val, int) or step_val < 1):
+                raise ApiError(HTTPStatus.BAD_REQUEST, "bad_request", "step 必须是正整数")
+            review_val = body.get("review_result", body.get("review"))
+            if review_val is not None and not isinstance(review_val, dict):
+                raise ApiError(HTTPStatus.BAD_REQUEST, "bad_request", "review_result 必须是 JSON 对象")
+            with Storage(self.server.db_path) as db:
+                resumed = Pipeline(db).resume(pipe_id, review=review_val, expected_step=step_val)
+            self.server.track_pipeline_state(pipe_id, resumed["status"])
+            self._send_json(HTTPStatus.OK, resumed)
+            return
+
+        pipe_cancel_match = re.fullmatch(r"/api/pipelines/([0-9a-f]{32})/cancel", clean_path)
+        if pipe_cancel_match:
+            if method != "POST":
+                raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method_not_allowed", "仅支持 POST 取消流水线")
+            pipe_id = pipe_cancel_match.group(1)
+            self._read_json_body(allow_empty=True)
+            with Storage(self.server.db_path) as db:
+                cancelled = Pipeline(db).cancel(pipe_id)
+            self.server.track_pipeline_state(pipe_id, cancelled["status"])
+            self._send_json(HTTPStatus.OK, cancelled)
+            return
+
+        pipe_cleanup_match = re.fullmatch(r"/api/pipelines/([0-9a-f]{32})/cleanup", clean_path)
+        if pipe_cleanup_match:
+            if method != "POST":
+                raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method_not_allowed", "仅支持 POST 清理流水线工作区")
+            pipe_id = pipe_cleanup_match.group(1)
+            self._read_json_body(allow_empty=True)
+            with Storage(self.server.db_path) as db:
+                cleaned = Pipeline(db).cleanup(pipe_id)
+            self.server.track_pipeline_state(pipe_id, cleaned["status"])
+            self._send_json(HTTPStatus.OK, cleaned)
+            return
+
+        if clean_path == "/api/memory":
+            if method == "GET":
+                target_repo = query.get("repo", [str(PROJECT_ROOT)])[0].strip() or str(PROJECT_ROOT)
+                category = query.get("category", [None])[0]
+                if category in ("", "all"):
+                    category = None
+                include_inactive = query.get("include_inactive", ["0"])[0] in ("1", "true")
+                with Storage(self.server.db_path) as db:
+                    store = MemoryStore(db)
+                    facts = store.list(target_repo, category=category, include_inactive=include_inactive)
+                    exported = store.export(target_repo)
+                self._send_json(HTTPStatus.OK, {
+                    "repo_path": exported["repo_path"],
+                    "facts": facts,
+                    "count": len(facts),
+                    "active_total": exported["count"],
+                    "markdown": exported["markdown"],
+                    "categories": list(FACT_CATEGORIES),
+                })
+                return
+            if method == "POST":
+                body = self._read_json_body()
+                repo_path = _require_str(body, "repo_path", label="仓库路径")
+                category = _require_str(body, "category", label="记忆分类")
+                key = _require_str(body, "key", label="记忆键")
+                summary = _require_str(body, "summary", label="记忆摘要")
+                source_ref = _require_str(body, "source_ref", label="来源标识", default="manual")
+                conf_raw = body.get("confidence", 0.85)
+                if isinstance(conf_raw, bool) or not isinstance(conf_raw, (int, float)) or not (0.0 <= float(conf_raw) <= 1.0):
+                    raise ApiError(HTTPStatus.BAD_REQUEST, "bad_request", "置信度必须在 0 到 1 之间")
+                with Storage(self.server.db_path) as db:
+                    saved = MemoryStore(db).save_fact(
+                        repo_path, category, key, summary, source_ref, confidence=float(conf_raw)
+                    )
+                self._send_json(HTTPStatus.CREATED, saved)
+                return
+            raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method_not_allowed", "仅支持 GET/POST /api/memory")
+
+        if clean_path == "/api/memory/extract":
+            if method != "POST":
+                raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method_not_allowed", "仅支持 POST /api/memory/extract")
+            body = self._read_json_body()
+            repo_path = _require_str(body, "repo_path", label="仓库路径")
+            commit = body.get("commit")
+            from_run = body.get("from_run")
+            from_pipeline = body.get("from_pipeline")
+            diff_text = body.get("diff_text")
+            for name, val in (("commit", commit), ("from_run", from_run), ("from_pipeline", from_pipeline), ("diff_text", diff_text)):
+                if val is not None and not isinstance(val, str):
+                    raise ApiError(HTTPStatus.BAD_REQUEST, "bad_request", f"{name} 必须是字符串")
+            commit = commit.strip() if isinstance(commit, str) and commit.strip() else None
+            from_run = from_run.strip() if isinstance(from_run, str) and from_run.strip() else None
+            from_pipeline = from_pipeline.strip() if isinstance(from_pipeline, str) and from_pipeline.strip() else None
+            use_ollama = body.get("use_ollama", False)
+            if not isinstance(use_ollama, bool):
+                raise ApiError(HTTPStatus.BAD_REQUEST, "bad_request", "use_ollama 必须是布尔值")
+            ollama_model = _require_str(body, "ollama_model", label="本地模型名称", default="qwen3.5:9b")
+            with Storage(self.server.db_path) as db:
+                extracted = MemoryStore(db).extract(
+                    repo_path,
+                    commit=commit,
+                    from_run=from_run,
+                    from_pipeline=from_pipeline,
+                    diff_text=diff_text,
+                    use_ollama=use_ollama,
+                    ollama_model=ollama_model,
+                )
+            self._send_json(HTTPStatus.OK, extracted)
+            return
+
+        mem_del_match = re.fullmatch(r"/api/memory/([0-9a-f]{32})", clean_path)
+        if mem_del_match:
+            if method != "DELETE":
+                raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "method_not_allowed", "仅支持 DELETE /api/memory/{fact_id}")
+            fact_id = mem_del_match.group(1)
+            hard = query.get("hard", ["0"])[0] in ("1", "true")
+            self._read_json_body(allow_empty=True)
+            with Storage(self.server.db_path) as db:
+                pruned = MemoryStore(db).prune(fact_id, hard=hard)
+            self._send_json(HTTPStatus.OK, pruned)
             return
 
         if clean_path == "/api/ledger/summary":

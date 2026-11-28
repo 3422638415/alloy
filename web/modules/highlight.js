@@ -1,19 +1,27 @@
-// 零外部依赖的 Python 语法高亮与切片交接 Prompt 生成器
+// 零外部依赖的多语言语法高亮（Python / JS / TS / Swift / C++）与切片交接 Prompt 生成器
 
-const PY_KEYWORDS = new Set([
+const KEYWORDS = new Set([
+  // Python
   "def", "class", "return", "import", "from", "as", "if", "elif", "else",
   "for", "while", "in", "not", "and", "or", "is", "None", "True", "False",
   "try", "except", "finally", "raise", "with", "async", "await", "yield",
-  "lambda", "pass", "break", "continue", "assert", "del", "global", "nonlocal", "match", "case",
+  "lambda", "pass", "break", "continue", "assert", "match", "case",
+  // JS / TS / Swift / C++
+  "function", "const", "let", "var", "export", "default", "interface", "type",
+  "enum", "implements", "extends", "new", "typeof", "void", "null", "undefined",
+  "true", "false", "func", "struct", "actor", "protocol", "extension", "guard",
+  "defer", "init", "deinit", "mutating", "public", "private", "protected",
+  "internal", "static", "final", "override", "namespace", "template", "typename",
+  "constexpr", "inline", "virtual", "auto", "nullptr",
 ]);
 
-const PY_BUILTINS = new Set([
-  "self", "cls", "int", "str", "float", "bool", "bytes", "dict", "list", "set",
-  "tuple", "Path", "Any", "Literal", "len", "range", "enumerate", "zip", "min",
-  "max", "sum", "sorted", "isinstance", "super", "property", "staticmethod", "classmethod",
+const BUILTINS = new Set([
+  "self", "cls", "this", "super", "int", "str", "float", "bool", "bytes",
+  "dict", "list", "set", "tuple", "Path", "Any", "Literal", "Promise",
+  "Record", "Array", "String", "Int", "Double", "Bool", "std", "size_t",
 ]);
 
-const TOKEN_RE = /(#.*$)|("""[\s\S]*?"""|'''[\s\S]*?'''|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')|(@[A-Za-z_][A-Za-z0-9_.]*)|\b([A-Za-z_][A-Za-z0-9_]*)\b|\b(\d+(?:\.\d+)?)\b/gm;
+const TOKEN_RE = /(\/\/.*$|#.*$)|("""[\s\S]*?"""|'''[\s\S]*?'''|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)|(@[A-Za-z_][A-Za-z0-9_.]*)|\b([A-Za-z_][A-Za-z0-9_]*)\b|\b(\d+(?:\.\d+)?)\b/gm;
 
 export function escapeHtml(raw) {
   return String(raw ?? "")
@@ -24,7 +32,29 @@ export function escapeHtml(raw) {
     .replace(/'/g, "&#39;");
 }
 
-export function highlightPythonLine(line) {
+export function detectFileLanguage(sourceStr = "") {
+  const filePart = String(sourceStr).split(":")[0].toLowerCase();
+  if (filePart.endsWith(".py")) return "Py";
+  if (filePart.endsWith(".ts") || filePart.endsWith(".tsx")) return "TS";
+  if (filePart.endsWith(".js") || filePart.endsWith(".jsx") || filePart.endsWith(".mjs")) return "JS";
+  if (filePart.endsWith(".swift")) return "Swift";
+  if ([".c", ".cc", ".cpp", ".h", ".hpp"].some((ext) => filePart.endsWith(ext))) return "C++";
+  return "";
+}
+
+export function renderLangBadge(lang) {
+  if (!lang) return "";
+  const clsMap = {
+    Py: "lang-py",
+    TS: "lang-ts",
+    JS: "lang-js",
+    Swift: "lang-swift",
+    "C++": "lang-cpp",
+  };
+  return `<span class="lang-badge ${clsMap[lang] || "lang-code"}">${escapeHtml(lang)}</span>`;
+}
+
+export function highlightSourceLine(line) {
   let result = "";
   let lastIndex = 0;
   let expectDefName = false;
@@ -46,12 +76,12 @@ export function highlightPythonLine(line) {
       if (expectDefName) {
         result += `<span class="tok-def">${escapeHtml(ident)}</span>`;
         expectDefName = false;
-      } else if (PY_KEYWORDS.has(ident)) {
+      } else if (KEYWORDS.has(ident)) {
         result += `<span class="tok-kw">${escapeHtml(ident)}</span>`;
-        if (ident === "def" || ident === "class") {
+        if (["def", "class", "function", "func", "struct", "interface", "actor"].includes(ident)) {
           expectDefName = true;
         }
-      } else if (PY_BUILTINS.has(ident)) {
+      } else if (BUILTINS.has(ident)) {
         result += `<span class="tok-bi">${escapeHtml(ident)}</span>`;
       } else {
         result += escapeHtml(ident);
@@ -69,17 +99,20 @@ export function highlightPythonLine(line) {
   return result || " ";
 }
 
-export function renderCodeBlock(text, startLine = 1, isPython = true) {
+export const highlightPythonLine = highlightSourceLine;
+
+export function renderCodeBlock(text, startLine = 1, isCode = true) {
   const lines = String(text ?? "").split("\n");
   const rows = lines.map((line, idx) => {
     const lineNo = startLine !== null && startLine !== undefined ? startLine + idx : idx + 1;
-    const htmlCode = isPython ? highlightPythonLine(line) : (escapeHtml(line) || " ");
+    const htmlCode = isCode ? highlightSourceLine(line) : (escapeHtml(line) || " ");
     return `<tr><td class="code-ln">${lineNo}</td><td class="code-src">${htmlCode}</td></tr>`;
   }).join("");
   return `<table class="code-table"><tbody>${rows}</tbody></table>`;
 }
 
 export const KIND_META = {
+  memory: { label: "项目记忆", cls: "kind-memory" },
   target: { label: "目标源码", cls: "kind-target" },
   stack: { label: "报错堆栈", cls: "kind-stack" },
   dependency: { label: "下游依赖签名", cls: "kind-dependency" },
@@ -91,15 +124,16 @@ export const KIND_META = {
 export function buildHandoffPrompt(sliceData) {
   const pct = ((sliceData.saving_ratio || 0) * 100).toFixed(1);
   const targets = (sliceData.query?.targets || []).join(", ");
+  const memCount = (sliceData.memory_hits || []).length;
   return [
     "# Alloy 最小上下文交接任务包",
     "",
     `- **目标仓库**：\`${sliceData.query?.repo_path || ""}\``,
     `- **切片目标**：\`${targets}\``,
-    `- **上下文预算**：${sliceData.sliced_tokens} Tokens（相对全仓 ${sliceData.full_repo_tokens} Tokens 已压缩 ${pct}%）`,
+    `- **上下文预算**：${sliceData.sliced_tokens} Tokens（相对全仓 ${sliceData.full_repo_tokens} Tokens 已压缩 ${pct}%${memCount ? `，已挂载 ${memCount} 条跨会话项目记忆` : ""}）`,
     "",
     "## 待执行任务说明",
-    "请仅基于下方 AST 最小上下文定位并完成修改，保持最小可行变更并通过相关单元测试：",
+    "请仅基于下方最小上下文与项目记忆约束完成修改，保持最小可行变更并通过相关测试：",
     "",
     "---",
     "",

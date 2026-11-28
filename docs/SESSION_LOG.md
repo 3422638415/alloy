@@ -406,3 +406,26 @@ Ran 90 tests in 33.304s
 
 OK
 ```
+
+## 2026-11-28 — v0.2 Web 控制台与 HTTP API 升级、跨模型安全终审及 v0.2.0 封版（feat/v0.2-studio → main）
+
+- **前置合龙与分支**：确认 `feat/v0.2-dag-engine`（`065227c`）与 `feat/v0.2-memory-slicer`（`2f34109`）均通过 `--ff-only` 快进合入 `main`，并从 `main` 切出 `feat/v0.2-studio`。
+- **跨模型安全终审发现与最小化修复**：
+  1. **流水线自动补丁符号链接穿透与非法模式拦截（`alloy/pipeline.py`、`alloy/worktree.py`）**：原 `Pipeline._execute` 对模型自动生成的 JSON `patch` 仅使用正则检查部分 mode 行便直接调用 `git apply`，存在模型伪造 `../`、`.git/` 或借由仓库内已有符号链接目录改写外部文件的风险。现统一接入强化后的 `_inspect_patch(data)`（阻断任意层 `.git`、`.alloy_worktrees`、`120000`/`160000` 模式及 `copy from`）与 `_ensure_no_symlink_ancestors(path, touched)`（逐级校验受影响路径祖先均非符号链接）。
+  2. **非 ASCII 引用路径回滚解码修正（`alloy/worktree.py`）**：修正 `_decode_git_path` 使用 `codecs.escape_decode` + UTF-8 解码 Git 八进制转义引号路径，避免含中文文件名的补丁在三方应用冲突回滚时因 Latin-1 误解码漏删未跟踪文件。
+  3. **跨会话记忆 Prompt 注入阻断（`alloy/memory.py`）**：新增 `has_prompt_injection()` 覆盖 `save_fact`、规则提炼、Ollama 增强解析与 `format_slice_memory`，拦截中英文越狱指令（如 `ignore previous instructions`、`忽略之前的所有指令`、`<|im_start|>`、`<system>` 等）与控制字符写入 `project_facts` 污染后续切片提示词。
+  4. **全站写接口 CSRF 与停机回收覆盖（`alloy/server.py`）**：将 `_verify_api_origin()` 的同源 `Origin` / `Sec-Fetch-Site` 校验从仅 `POST` 扩展至全部非 `GET`/`HEAD` 方法（含 `DELETE /api/memory/{fact_id}`）；同时在 `AlloyHTTPServer.server_close()` 中同步取消本实例派生的活跃 `pipeline_runs` 并停止后台 `Dispatcher`。
+- **HTTP API 与高质感 Web 控制台 v0.2 交付**：
+  - `alloy/server.py`：完整映射 `/api/pipelines/template`、`/api/pipelines*`（含 `?step=` 单步 Diff、`resume` 审查门禁、`cancel`、`cleanup`）、`/api/memory*`（列表/导出、手动创建、多源提炼、删除）、多语言 `/api/repo/inspect` 与带 `include_memory` 的 `/api/slice`、以及默认 `dry_run: true` 的 `/api/arena/runs/{id}/apply`。
+  - `web/`（新增 `web/modules/dag_svg.js`，升级 `index.html`、`styles.css`、`app.js`、`modules/highlight.js`）：构建五大视图（`1`–`5` 快捷键），包括原生交互式 SVG 条件 DAG 拓扑图、五重预算进度仪表、Codex 严预算 `fail-closed` 预警、人工交接/只读审查/中断恢复工作台、多语言徽章与记忆命中展示、盲评胜者两步 Dry-Run 三方应用面板及跨会话项目记忆管理台。
+- **测试与端到端实测结果**：
+  - 在 `tests/test_server.py` 新增 4 组综合集成与安全回归测试（覆盖多语言切片+记忆命中、Prompt 注入与跨源 `DELETE` 拦截、胜者补丁脏工作区阻断与两步三方应用、DAG 流水线 Codex 熔断 / Handoff 恢复 / 审查期间篡改 `409` 拦截 / 恶意符号链接补丁防御 / 优雅停机取消活跃流水线），全量 **94 项自动化测试 100% 通过**：
+
+```text
+$ PATH="/opt/homebrew/bin:$PATH" python3 -m unittest discover -s tests -v
+Ran 94 tests in 34.997s
+
+OK
+```
+
+  - 启动 `127.0.0.1:8788` 本地服务完成端到端验收：内置 `webview_browser` 访问 `http://127.0.0.1:8788` 时因当前宿主 Electron 环境返回 `ISOLATED_WORLD_UNAVAILABLE` 无法挂载隔离脚本；随即通过 Node v24.14.0 对全部 5 个前端 ES6 模块执行 `node --check` 语法校验、核验 `app.js` 引用的全部 112 个静态/动态 DOM ID 100% 匹配，并对运行中的 `127.0.0.1:8788` 执行完整 7 步实时 API + 原生 SVG/Diff/高亮模块渲染联调（静态离线托管、记忆提炼、多语言+记忆切片、补丁两步三方应用、Codex 预算熔断 + Handoff 全节点闭环恢复、账本 SVG），全部零报错通过。

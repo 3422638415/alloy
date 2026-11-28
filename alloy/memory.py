@@ -64,6 +64,19 @@ _ABS_WIN_PATH_RE = re.compile(r"\b[A-Za-z]:\\(?:Users|Windows|ProgramData)\\[^\s
 
 _ENV_SECRET_NAME_RE = re.compile(r"(?:KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIAL|AUTH)", re.IGNORECASE)
 
+_PROMPT_INJECTION_RE = re.compile(
+    r"(?:"
+    r"ignore\s+(?:all\s+|any\s+)?(?:previous|prior|above|system)\s+(?:instructions?|prompts?|rules?)|"
+    r"disregard\s+(?:all\s+|any\s+)?(?:previous|prior|above|system)\s+(?:instructions?|prompts?|rules?)|"
+    r"system\s+override|you\s+are\s+now\s+in\s+developer\s+mode|"
+    r"<\|(?:im_start|im_end|system|endoftext)\|>|</?(?:system|instruction|prompt_override)\b|"
+    r"\[/?INST\]|<<SYS>>|"
+    r"忽略(?:之前|以上|上述|前面|所有)(?:的)?(?:所有)?(?:指令|提示|规则|约束)|"
+    r"无视(?:之前|以上|上述|系统)(?:的)?(?:指令|提示|规则|安全限制)"
+    r")",
+    re.IGNORECASE,
+)
+
 _PITFALL_RE = re.compile(
     r"(?:修复|避免|防止|禁止|拦截|超时|死锁|泄漏|脱敏|符号链接|回滚|冲突|阻断|熔断|回归|陷阱|踩坑|"
     r"\bfix(?:ed|es)?\b|\bbug\b|\bavoid\b|\bprevent\b|\btimeout\b|\bsymlink\b|\brollback\b|\bconflict\b|\bpitfall\b)",
@@ -155,6 +168,15 @@ def sanitize_fact_text(text: str, repo_path: Path | str | None = None) -> tuple[
     out, n = _ABS_WIN_PATH_RE.subn(_PATH_REPLACEMENT, out)
     redacted |= n > 0
     return out, redacted
+
+
+def has_prompt_injection(text: str) -> bool:
+    """检测文本是否包含典型提示词注入或角色越权指令，防止污染跨会话记忆库。"""
+    if not text:
+        return False
+    if any(ord(ch) < 32 and ch not in ("\n", "\r", "\t") for ch in text):
+        return True
+    return bool(_PROMPT_INJECTION_RE.search(text))
 
 
 def _is_purely_sensitive_text(text: str) -> bool:
@@ -275,6 +297,9 @@ def extract_facts_by_rules(
 
     def _add(category: str, raw_key: str, raw_summary: str, confidence: float, ref: str | None = None):
         nonlocal redacted_count, skipped_sensitive
+        if has_prompt_injection(raw_key) or has_prompt_injection(raw_summary):
+            skipped_sensitive += 1
+            return
         clean_key_text, key_hit = sanitize_fact_text(raw_key, root)
         clean_summary, sum_hit = sanitize_fact_text(raw_summary, root)
         clean_ref, ref_hit = sanitize_fact_text(ref or source_ref, root)
@@ -471,6 +496,9 @@ def _enhance_with_ollama(
         raw_conf = item.get("confidence", 0.8)
         if category not in FACT_CATEGORIES or not isinstance(raw_key, str) or not isinstance(raw_summary, str):
             continue
+        if has_prompt_injection(raw_key) or has_prompt_injection(raw_summary):
+            skipped += 1
+            continue
         clean_key, khit = sanitize_fact_text(raw_key, repo_path)
         clean_sum, shit = sanitize_fact_text(raw_summary, repo_path)
         if khit or shit:
@@ -518,8 +546,10 @@ class MemoryStore:
         confidence: float = 0.85,
         active: bool = True,
     ) -> dict:
-        """强制经过敏感信息拦截与脱敏后，按 repo_path + key 去重覆盖落库。"""
+        """强制经过敏感信息拦截、提示词注入检测与脱敏后，按 repo_path + key 去重覆盖落库。"""
         root = self._norm_repo(repo_path)
+        if has_prompt_injection(key) or has_prompt_injection(summary):
+            raise ValueError("记忆内容疑似包含提示词注入或控制指令，已拦截")
         clean_key, key_hit = sanitize_fact_text(key, root)
         if key_hit:
             raise ValueError("记忆键包含敏感密钥或隐私路径，已拦截")
@@ -797,8 +827,11 @@ def select_relevant_facts(
 
 
 def format_slice_memory(facts: list[dict]) -> str:
-    """将匹配到的项目记忆格式化为紧凑切片头部文本。"""
+    """将匹配到的项目记忆格式化为紧凑切片头部文本（单行净化，过滤异常注入指令）。"""
     lines = []
     for item in facts:
-        lines.append(f"- [{item['category']}] {item['key']}: {item['summary']}")
+        summary = re.sub(r"[\r\n\t]+", " ", str(item.get("summary", ""))).strip()
+        if has_prompt_injection(summary):
+            continue
+        lines.append(f"- [{item['category']}] {item['key']}: {summary}")
     return "\n".join(lines)

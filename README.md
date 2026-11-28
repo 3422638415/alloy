@@ -17,10 +17,12 @@ cd /Users/dream/Projects/alloy
 python3 alloy_cli.py serve --port 8788
 ```
 
-浏览器打开 `http://127.0.0.1:8788`（支持键盘 `1` / `2` / `3` 快速切屏）：
-- **视图 1｜AST 上下文切片器**：扫描本地 Git 仓库 Python 符号，按字符与 Token 双预算精准提取目标函数、下游调用签名、上游调用点（±5 行）与关联单测，一键复制交接 Prompt 或带入竞技场。
-- **视图 2｜双槽盲评竞技场**：一键编排 `Codex Sol vs Carbon 桌面交接`、`Codex Sol vs Astra（双自动）` 或 `Codex vs Ollama Qwen 3.5`；自动槽位在后台双线程持久队列中异步改码并跑验收，实时流光轮询自动更新带行号红绿 Unified Diff，盲选胜者后揭晓真实模型归属并导出 `.patch`。
-- **视图 3｜模型效能与成本账本**：基于已揭晓对局的原生 SVG 矢量看板，按任务类别筛选对比各模型一次通过率、盲评胜率、平均耗时与累计省下的 Token。
+浏览器打开 `http://127.0.0.1:8788`（支持键盘 `1`–`5` 快速切屏）：
+- **视图 1｜多语言 AST 上下文切片器**：自动索引 Python、`JS`/`TS`、`Swift` 与 `C`/`C++` 符号，按字符与 Token 双预算提取目标定义、依赖签名、上游调用点（±5 行）与关联测试，支持一键挂载关联项目记忆。
+- **视图 2｜双槽盲评竞技场**：一键编排 `Codex Sol vs Carbon 桌面交接`、`Codex Sol vs Astra（双自动）` 或 `Codex vs Ollama Qwen 3.5`；盲选揭晓真实模型归属后，支持「`1. 安全预检 (Dry-Run)` → `2. 确认三方应用`」两步安全合入主工作区或导出 `.patch`。
+- **视图 3｜DAG 流水线监控台（Pipeline Studio）**：基于原生交互式 SVG 拓扑图编排 `slice → implement → test ⇄ fix → review → completed` 条件闭环，实时监控五重硬预算熔断器（步数、阶段重试、墙钟时间、Token、估算 USD）、人工交接恢复与只读审查门禁。
+- **视图 4｜跨会话项目记忆库（Project Memory）**：按架构/契约/坑点/决策分类管理项目事实，支持从近期 Git 提交、盲评胜者或已完成流水线一键提炼去重、导出 Markdown 与移除过期条目。
+- **视图 5｜模型效能与成本账本**：基于已揭晓对局的原生 SVG 矢量看板，按任务类别筛选对比各模型一次通过率、盲评胜率、平均耗时与累计省下的 Token。
 
 ### 2. 命令行（CLI）核心工作流
 
@@ -28,10 +30,10 @@ python3 alloy_cli.py serve --port 8788
 # 1) 只读探测本机 Codex CLI 与 Ollama 模型就绪状态
 python3 alloy_cli.py health
 
-# 2) 生成 AST 最小上下文切片并导出 Markdown
-python3 alloy_cli.py slice --repo . --target alloy/arena.py:Arena.decide --markdown /tmp/slice.md
+# 2) 生成多语言上下文切片（可选挂载关联项目记忆）并导出 Markdown
+python3 alloy_cli.py slice --repo . --target alloy/arena.py:Arena.decide --with-memory --markdown /tmp/slice.md
 
-# 3) 发起混合多 Runner 异步盲评（Codex 自动执行 vs Carbon 零 Key 桌面交接）
+# 3) 发起混合多 Runner 异步盲评、盲选揭晓与安全三方应用补丁
 python3 alloy_cli.py arena create \
   --repo /path/to/target-repo \
   --target pkg/core.py:compute \
@@ -41,13 +43,25 @@ python3 alloy_cli.py arena create \
   --test-cmd "python3 -m unittest discover -s tests -v" \
   --slot-spec codex_cli:gpt-6.2-sol:medium \
   --slot-spec handoff_pack:Gemini-4-Carbon
-
-# 4) 查询实时进度、手动槽位回收、盲选揭晓、查看账本与安全清理
 python3 alloy_cli.py arena status <run_id>
-python3 alloy_cli.py arena collect <run_id> slot_b
 python3 alloy_cli.py arena decide <run_id> slot_a
-python3 alloy_cli.py ledger summary
+python3 alloy_cli.py arena apply <run_id> --dry-run
+python3 alloy_cli.py arena apply <run_id> --confirm
 python3 alloy_cli.py arena cleanup <run_id>
+
+# 4) 启动带五重硬预算熔断的条件 DAG 自动化流水线
+python3 alloy_cli.py pipeline run \
+  --repo /path/to/target-repo \
+  --target pkg/core.py:compute \
+  --task "修复边界溢出并通过回归测试" \
+  --test-cmd "python3 -m unittest discover -s tests -v"
+python3 alloy_cli.py pipeline status <pipe_id>
+python3 alloy_cli.py pipeline cleanup <pipe_id>
+
+# 5) 跨会话项目记忆提炼、导出与效能账本汇总
+python3 alloy_cli.py memory extract --repo . --commit HEAD
+python3 alloy_cli.py memory export --repo .
+python3 alloy_cli.py ledger summary
 ```
 
 ### 3. 运行全量自动化测试套件
@@ -80,8 +94,8 @@ python3 -m unittest discover -s tests -v
 ## 里程碑路线图
 
 - [x] **v0.1.0（已封版）**：Python AST 最小上下文切片 + Git Worktree 双槽盲评引擎 + `codex_cli` / `ollama_http` / `handoff_pack` 异步多 Runner 调度 + SQLite WAL 效能账本 + 零依赖高质感本地 Web 控制台。
-- [ ] **v0.2**：DAG 自动化「写 → 审 → 测 → 修」闭环流水线、重试/Token 预算熔断器、补丁一键三方合并（`git apply --3way`）及多语言 AST 切片扩展（TypeScript / Swift / C++）。
-- [ ] **v0.3**：跨会话项目记忆增量压缩器（`alloy memory`）与基于历史账本胜率的智能路由推荐。
+- [x] **v0.2.0（已封版）**：声明式条件 DAG 流水线与五重硬预算熔断器（Pipeline Studio）+ 跨会话项目记忆压缩与防注入/防泄密保护（Project Memory）+ 多语言静态切片（Python / JS / TS / Swift / C++）+ 胜者补丁两步安全三方合并（`git apply --3way`）。
+- [ ] **v0.3**：基于历史效能账本胜率与任务特征的自适应多模型智能路由推荐与本地 `bge-m3` 语义检索增强切片。
 
 ## 文档索引
 

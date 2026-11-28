@@ -15,7 +15,7 @@ from .process import Cancellation, cancel_scope, git
 from .runners.ollama_http import OllamaHttpRunner
 from .slicer import build_slice
 from .storage import Storage
-from .worktree import Worktrees
+from .worktree import Worktrees, _ensure_no_symlink_ancestors, _inspect_patch, safe_child_path
 
 ACTIVE = ("queued", "running", "awaiting_handoff", "interrupted")
 STEP_COLUMNS = ("seq,node_id,status,started_at,duration_ms,input_summary,exit_code,input_tokens,"
@@ -75,7 +75,10 @@ class Pipeline:
             filename, sep, symbol = target.partition(":")
             file = Path(filename)
             if file.is_absolute():
-                file = file.relative_to(trees.root)
+                resolved = file.resolve()
+                if not resolved.is_relative_to(trees.root):
+                    raise ValueError("切片目标超出仓库")
+                file = resolved.relative_to(trees.root)
             if ".." in file.parts:
                 raise ValueError("切片目标超出仓库")
             relative_targets.append(str(file) + sep + symbol)
@@ -249,11 +252,10 @@ class Pipeline:
             raise Halt("failed", "模型未返回约定的 JSON") from None
 
     def _handoff(self, row, node, prompt):
-        folder = self.db.path.parent / "pipelines" / row["id"]
-        if folder.resolve() != folder:
-            raise ValueError("流水线交接目录包含符号链接")
-        folder.mkdir(parents=True, exist_ok=True)
-        path = folder / f'{row["step_count"]}.json'
+        path = safe_child_path(
+            self.db.path.parent, "pipelines", row["id"], f'{row["step_count"]}.json', label="流水线交接目录"
+        )
+        path.parent.mkdir(parents=True, exist_ok=True)
         payload = {"run_id":row["id"], "seq":row["step_count"], "kind":node.kind, "model_name":node.model_name,
                    "reasoning_effort":node.reasoning_effort, "worktree_path":row["worktree_path"],
                    "test_cmd":json.loads(row["test_cmd"]), "prompt":prompt}
@@ -323,10 +325,15 @@ class Pipeline:
             if not isinstance(result, dict) or set(result) != {"patch"} or not isinstance(result["patch"], str):
                 raise ValueError("模型补丁格式错误")
             if result["patch"]:
-                if re.search(r"^(?:new (?:file )?mode|index [^ ]+) (?:120000|160000)$",
+                if re.search(r"^(?:new (?:file )?mode|old mode|index [^ ]+) (?:120000|160000)$",
                              result["patch"], re.MULTILINE):
                     raise Halt("failed", "自动补丁不能创建符号链接或嵌套仓库")
                 data = result["patch"].encode()
+                try:
+                    touched = _inspect_patch(data)
+                    _ensure_no_symlink_ancestors(path, touched)
+                except ValueError as exc:
+                    raise Halt("failed", str(exc)) from None
                 git(path, "apply", "--check", "--whitespace=nowarn", "-", input_data=data)
                 self._check(rid)
                 git(path, "apply", "--whitespace=nowarn", "-", input_data=data)

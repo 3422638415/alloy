@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Alloy Studio — 跨模型盲评与省 Token 调度中枢</title>
+  <title>Alloy Studio v0.2 — 跨模型编排、DAG 流水线与记忆中枢</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%2311141c'/%3E%3Cpath d='M16 5L26 11V21L16 27L6 21V11L16 5Z' stroke='%236366f1' stroke-width='2' fill='none'/%3E%3Cpath d='M16 10L21.5 13.2V19.8L16 23L10.5 19.8V13.2L16 10Z' fill='%2310b981' fill-opacity='0.85'/%3E%3C/svg%3E" />
   <link rel="stylesheet" href="/styles.css" />
 </head>
@@ -33,31 +33,41 @@
       <div class="brand-copy">
         <div class="brand-title-row">
           <span class="brand-name">Alloy</span>
-          <span class="brand-version">v0.1</span>
+          <span class="brand-version">v0.2</span>
           <span class="loopback-pill" title="安全策略：仅绑定本地回环地址 127.0.0.1">
             <svg width="11" height="11" viewBox="0 0 16 16" fill="none"><rect x="3" y="7" width="10" height="7" rx="1.8" stroke="currentColor" stroke-width="1.5"/><path d="M5.2 7V5a2.8 2.8 0 015.6 0v2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
             127.0.0.1
           </span>
         </div>
-        <span class="brand-subtitle">跨模型同题盲评与省 Token 调度中枢</span>
+        <span class="brand-subtitle">多模型盲评 · DAG 预算流水线 · 跨会话记忆中枢</span>
       </div>
     </div>
 
     <nav class="view-tabs" role="tablist" aria-label="核心工作台视图切换">
       <button type="button" class="view-tab active" role="tab" aria-selected="true" data-view="slicer" id="tab-slicer">
-        <svg width="15" height="15" viewBox="0 0 16 16" fill="none"><path d="M2.5 4.5h11M2.5 8h7M2.5 11.5h4.5M11.5 7.5l2 2-2 2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
-        <span>AST 上下文切片</span>
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M2.5 4.5h11M2.5 8h7M2.5 11.5h4.5M11.5 7.5l2 2-2 2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        <span>多语言切片</span>
         <kbd class="tab-kbd">1</kbd>
       </button>
       <button type="button" class="view-tab" role="tab" aria-selected="false" data-view="arena" id="tab-arena">
-        <svg width="15" height="15" viewBox="0 0 16 16" fill="none"><path d="M8 2v12M2.5 4.5h4v7h-4zM9.5 4.5h4v7h-4z" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
-        <span>双槽盲评竞技场</span>
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M8 2v12M2.5 4.5h4v7h-4zM9.5 4.5h4v7h-4z" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        <span>盲评竞技场</span>
         <kbd class="tab-kbd">2</kbd>
       </button>
-      <button type="button" class="view-tab" role="tab" aria-selected="false" data-view="ledger" id="tab-ledger">
-        <svg width="15" height="15" viewBox="0 0 16 16" fill="none"><path d="M2.5 13.5h11M4.5 11V7.5M8 11V4M11.5 11V6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
-        <span>模型效能账本</span>
+      <button type="button" class="view-tab" role="tab" aria-selected="false" data-view="pipeline" id="tab-pipeline">
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none"><circle cx="3.5" cy="8" r="2" stroke="currentColor" stroke-width="1.4"/><circle cx="8.5" cy="4" r="2" stroke="currentColor" stroke-width="1.4"/><circle cx="12.5" cy="11.5" r="2" stroke="currentColor" stroke-width="1.4"/><path d="M5.3 7l1.5-1.8M9.8 5.6l1.6 4.1" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+        <span>DAG 流水线</span>
         <kbd class="tab-kbd">3</kbd>
+      </button>
+      <button type="button" class="view-tab" role="tab" aria-selected="false" data-view="memory" id="tab-memory">
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M3 4.5A1.5 1.5 0 014.5 3h7A1.5 1.5 0 0113 4.5v7a1.5 1.5 0 01-1.5 1.5h-7A1.5 1.5 0 013 11.5v-7zM5.5 6.5h5M5.5 9.5h3.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+        <span>项目记忆库</span>
+        <kbd class="tab-kbd">4</kbd>
+      </button>
+      <button type="button" class="view-tab" role="tab" aria-selected="false" data-view="ledger" id="tab-ledger">
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M2.5 13.5h11M4.5 11V7.5M8 11V4M11.5 11V6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+        <span>效能账本</span>
+        <kbd class="tab-kbd">5</kbd>
       </button>
     </nav>
 
@@ -84,15 +94,14 @@
   </header>
 
   <main class="workspace">
-    <!-- 视图 1：AST 上下文切片器 -->
+    <!-- 视图 1：AST 多语言上下文切片器 -->
     <section class="view-panel active" id="view-slicer" role="tabpanel" aria-labelledby="tab-slicer">
       <div class="slicer-grid">
-        <!-- 左侧：切片配置与仓库符号探索 -->
         <aside class="panel slicer-sidebar">
           <div class="panel-header">
             <div>
-              <h2 class="panel-title">AST 最小上下文配置</h2>
-              <p class="panel-desc">精准提取目标符号源码、调用签名与关联测试</p>
+              <h2 class="panel-title">多语言最小上下文切片</h2>
+              <p class="panel-desc">支持 Py / JS / TS / Swift / C++ 符号提取与记忆注入</p>
             </div>
           </div>
 
@@ -104,14 +113,13 @@
                 <button type="button" class="btn btn-secondary" id="btn-inspect-repo">扫描符号</button>
               </div>
               <div class="repo-meta-bar" id="repo-meta-bar">
-                <span class="muted-hint">点击「扫描符号」索引仓库内 Python 文件与函数签名</span>
+                <span class="muted-hint">点击「扫描符号」索引多语言源码文件与函数签名</span>
               </div>
             </div>
 
-            <!-- 交互式 AST 符号选择器 -->
             <div class="symbol-explorer" id="symbol-explorer" hidden>
               <div class="explorer-toolbar">
-                <select id="explorer-file-select" class="select-input mono" aria-label="选择仓库内 Python 文件"></select>
+                <select id="explorer-file-select" class="select-input mono" aria-label="选择仓库内源码文件"></select>
                 <button type="button" class="btn btn-ghost btn-xs" id="btn-add-whole-file">+ 整文件</button>
               </div>
               <div class="explorer-symbols" id="explorer-symbols"></div>
@@ -120,14 +128,22 @@
             <div class="field-group">
               <div class="label-row">
                 <label class="field-label" for="slice-target-input">切片目标列表</label>
-                <span class="label-hint">支持 <code>文件.py</code> 或 <code>文件.py:类.方法</code></span>
+                <span class="label-hint">支持 <code>.py/.ts/.swift/.cpp:符号</code></span>
               </div>
               <div class="input-with-btn">
-                <input type="text" id="slice-target-input" class="text-input mono" placeholder="例如 alloy/arena.py:Arena.decide" />
+                <input type="text" id="slice-target-input" class="text-input mono" placeholder="例如 alloy/arena.py:Arena.decide 或 src/vec.hpp:Vec::len" />
                 <button type="button" class="btn btn-secondary" id="btn-add-target">添加</button>
               </div>
               <div class="selected-targets" id="slice-targets-chips"></div>
             </div>
+
+            <label class="toggle-card" for="slice-include-memory">
+              <div class="toggle-copy">
+                <span class="toggle-title">挂载关联项目记忆（最多 8 条）</span>
+                <span class="toggle-sub">按目标路径与符号自动检索活跃架构契约与防坑记录</span>
+              </div>
+              <input type="checkbox" id="slice-include-memory" class="toggle-checkbox" checked />
+            </label>
 
             <div class="budget-grid">
               <div class="field-group">
@@ -155,7 +171,7 @@
 
             <button type="submit" class="btn btn-primary btn-block" id="btn-run-slice">
               <svg width="15" height="15" viewBox="0 0 16 16" fill="none"><path d="M3 8.5l3.2 3.2L13 4.8" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
-              <span>生成 AST 最小切片包</span>
+              <span>生成最小上下文切片包</span>
             </button>
           </form>
 
@@ -170,14 +186,12 @@
           </div>
         </aside>
 
-        <!-- 右侧：Token 压缩可视化、文件依赖芯片与语法高亮预览 -->
         <div class="slicer-main">
-          <!-- Token 节省对比卡 -->
           <div class="panel compression-card" id="slice-metrics-card">
             <div class="compression-top">
               <div>
-                <div class="eyebrow">TOKEN LEAN COMPRESSION · 静态依赖裁剪率</div>
-                <h3 class="compression-headline" id="slice-headline">执行 AST 切片以量化全仓 Token 压缩效果</h3>
+                <div class="eyebrow">TOKEN LEAN COMPRESSION · 多语言静态依赖裁剪率</div>
+                <h3 class="compression-headline" id="slice-headline">执行静态切片以量化全仓 Token 压缩效果</h3>
               </div>
               <div class="saving-hero" id="slice-saving-badge">
                 <span class="saving-value" id="slice-saving-pct">--%</span>
@@ -188,10 +202,7 @@
             <div class="comparison-bars">
               <div class="bar-row">
                 <div class="bar-label-row">
-                  <span class="bar-title">
-                    <span class="dot dot-muted"></span>
-                    原始全仓 Python 基线
-                  </span>
+                  <span class="bar-title"><span class="dot dot-muted"></span>原始全仓同语言基线</span>
                   <span class="bar-stats mono" id="bar-full-stats">0 Tokens · 0 字符</span>
                 </div>
                 <div class="bar-track">
@@ -200,10 +211,7 @@
               </div>
               <div class="bar-row">
                 <div class="bar-label-row">
-                  <span class="bar-title">
-                    <span class="dot dot-accent"></span>
-                    AST 最小上下文切片后
-                  </span>
+                  <span class="bar-title"><span class="dot dot-accent"></span>最小上下文切片后</span>
                   <span class="bar-stats mono" id="bar-sliced-stats">0 Tokens · 0 字符</span>
                 </div>
                 <div class="bar-track">
@@ -213,11 +221,12 @@
             </div>
 
             <div class="dependency-strip" id="slice-file-chips">
-              <span class="muted-hint">生成后将在此展示涉及的目标源码、下游签名、调用点与测试文件标签</span>
+              <span class="muted-hint">生成后将在此展示语言徽章（Py / JS / TS / Swift / C++）、依赖签名与关联测试标签</span>
             </div>
+
+            <div class="memory-hits-box" id="slice-memory-hits" hidden></div>
           </div>
 
-          <!-- 源码语法高亮与交接 Prompt 预览 -->
           <div class="panel preview-card">
             <div class="preview-toolbar">
               <div class="segmented-mini" role="group" aria-label="预览模式">
@@ -225,6 +234,9 @@
                 <button type="button" class="seg-btn" data-preview-mode="markdown" id="btn-mode-markdown">原始 Markdown 包</button>
               </div>
               <div class="toolbar-actions">
+                <button type="button" class="btn btn-ghost btn-sm" id="btn-send-to-pipeline" disabled>
+                  <span>带入 DAG 流水线</span>
+                </button>
                 <button type="button" class="btn btn-ghost btn-sm" id="btn-send-to-arena" disabled>
                   <span>带入盲评竞技场</span>
                 </button>
@@ -232,7 +244,6 @@
                   <span>复制切片 Markdown</span>
                 </button>
                 <button type="button" class="btn btn-primary btn-sm" id="btn-copy-handoff-prompt" disabled>
-                  <svg width="14" height="14" viewBox="0 0 16 16" fill="none"><rect x="5" y="5" width="8.5" height="8.5" rx="1.6" stroke="currentColor" stroke-width="1.4"/><path d="M3 10.5H2.6A1.6 1.6 0 011 8.9V2.6A1.6 1.6 0 012.6 1h6.3a1.6 1.6 0 011.6 1.6V3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
                   <span>一键复制交接 Prompt</span>
                 </button>
               </div>
@@ -246,7 +257,7 @@
                   <svg width="28" height="28" viewBox="0 0 24 24" fill="none"><path d="M4 7h16M4 12h10M4 17h7M17 11l3 3-3 3" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
                 </div>
                 <h4>尚未生成上下文切片</h4>
-                <p>在左侧选择目标仓库与符号后点击「生成 AST 最小切片包」，即可实时查看压缩比例、依赖图谱与高亮源码。</p>
+                <p>在左侧选择目标仓库与多语言符号后点击「生成最小上下文切片包」，即可查看压缩率、命中项目记忆与高亮源码。</p>
               </div>
             </div>
           </div>
@@ -256,7 +267,6 @@
 
     <!-- 视图 2：多模型同题盲评竞技场 -->
     <section class="view-panel" id="view-arena" role="tabpanel" aria-labelledby="tab-arena" hidden>
-      <!-- 竞技场顶栏：轮次切换与新建入口 -->
       <div class="arena-topbar panel">
         <div class="arena-runs-picker">
           <span class="section-caption">盲评轮次</span>
@@ -273,7 +283,6 @@
         </div>
       </div>
 
-      <!-- 新建盲评任务抽屉卡片 -->
       <div class="panel arena-create-drawer" id="arena-create-drawer" hidden>
         <div class="drawer-header">
           <div>
@@ -299,7 +308,7 @@
           </div>
           <div class="field-group">
             <label class="field-label" for="arena-targets">切片目标（逗号分隔多个目标）</label>
-            <input type="text" id="arena-targets" class="text-input mono" placeholder="例如 main.py:answer, pkg/util.py" required />
+            <input type="text" id="arena-targets" class="text-input mono" placeholder="例如 main.py:answer, src/app.ts:boot" required />
           </div>
           <div class="field-group">
             <label class="field-label" for="arena-title">任务标题</label>
@@ -325,7 +334,6 @@
             <input type="text" id="arena-test-cmd" class="text-input mono" placeholder="python3 -m unittest discover -s tests -v" required />
           </div>
 
-          <!-- 候选配置卡 1 -->
           <div class="slot-spec-card" id="cand-spec-card-1">
             <div class="slot-spec-head">
               <span class="slot-spec-title">参赛候选 1（随机洗牌入槽）</span>
@@ -357,7 +365,6 @@
             </div>
           </div>
 
-          <!-- 候选配置卡 2 -->
           <div class="slot-spec-card" id="cand-spec-card-2">
             <div class="slot-spec-head">
               <span class="slot-spec-title">参赛候选 2（随机洗牌入槽）</span>
@@ -400,19 +407,223 @@
         </form>
       </div>
 
-      <!-- 当前盲评任务主体 -->
-      <div id="arena-active-container">
-        <div class="panel empty-state arena-empty">
-          <div class="empty-icon">
-            <svg width="30" height="30" viewBox="0 0 24 24" fill="none"><path d="M12 3v18M4 7h6v10H4zM14 7h6v10h-6z" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      <div id="arena-active-container"></div>
+    </section>
+
+    <!-- 视图 3：DAG 流水线监控台（Pipeline Studio） -->
+    <section class="view-panel" id="view-pipeline" role="tabpanel" aria-labelledby="tab-pipeline" hidden>
+      <div class="arena-topbar panel">
+        <div class="arena-runs-picker">
+          <span class="section-caption">DAG 流水线</span>
+          <div class="runs-pills" id="pipeline-runs-pills">
+            <span class="muted-hint">暂无流水线记录</span>
           </div>
-          <h4>尚无进行中的盲评对局</h4>
-          <p>点击右上角「新建同题盲评任务」，系统将在受控 <code>.alloy_worktrees/</code> 下创建双槽隔离环境并生成交接包。</p>
+        </div>
+        <div class="arena-topbar-actions">
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-refresh-pipeline">刷新流水线</button>
+          <button type="button" class="btn btn-primary btn-sm" id="btn-toggle-create-pipeline">
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M8 3v10M3 8h10" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+            <span>新建 DAG 流水线</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- 新建 DAG 流水线配置抽屉 -->
+      <div class="panel arena-create-drawer" id="pipeline-create-drawer" hidden>
+        <div class="drawer-header">
+          <div>
+            <h3 class="panel-title">创建条件 DAG 自动化流水线（五重硬预算熔断保护）</h3>
+            <p class="panel-desc">自动执行 <code>slice → implement → test ⇄ fix → review → completed</code>，每步原子记账并受控于严格回退额度与预算硬顶。</p>
+          </div>
+          <button type="button" class="icon-btn" id="btn-close-create-pipeline" aria-label="收起创建面板">✕</button>
+        </div>
+
+        <div class="combo-preset-bar" id="pipeline-mode-presets">
+          <span class="preset-bar-label">流水线编排模板：</span>
+          <button type="button" class="combo-chip active" data-action="apply-pipe-preset" data-pipe-preset="ollama_auto">🧠 本机 Ollama 全自动闭环 (qwen3.5:9b)</button>
+          <button type="button" class="combo-chip" data-action="apply-pipe-preset" data-pipe-preset="carbon_handoff">🤝 桌面 Agent 交接 + 人工只读审查</button>
+          <button type="button" class="combo-chip" data-action="apply-pipe-preset" data-pipe-preset="hybrid_review">🛡️ 本机自动改码 + 人工终审门禁</button>
+        </div>
+
+        <form id="pipeline-create-form" class="arena-form-grid">
+          <div class="field-group">
+            <label class="field-label" for="pipe-repo">目标 Git 仓库根目录</label>
+            <input type="text" id="pipe-repo" class="text-input mono" required />
+          </div>
+          <div class="field-group">
+            <label class="field-label" for="pipe-targets">切片目标（逗号分隔多个文件或符号）</label>
+            <input type="text" id="pipe-targets" class="text-input mono" placeholder="例如 main.py:answer" required />
+          </div>
+          <div class="field-group span-2">
+            <label class="field-label" for="pipe-task">流水线任务指令（Task）</label>
+            <textarea id="pipe-task" class="textarea-input" rows="2" placeholder="描述需要实现或修复的目标，测试失败摘要将自动回喂至 fix 节点..." required></textarea>
+          </div>
+          <div class="field-group span-2">
+            <label class="field-label" for="pipe-test-cmd">统一自动验收命令（在隔离 Worktree 内执行）</label>
+            <input type="text" id="pipe-test-cmd" class="text-input mono" value="python3 -m unittest discover -s tests -v" required />
+          </div>
+
+          <!-- 三个模型阶段节点配置 -->
+          <div class="span-2 pipe-stages-grid">
+            <div class="slot-spec-card">
+              <div class="slot-spec-head">
+                <span class="slot-spec-title">1. 改码节点 (implement)</span>
+              </div>
+              <select id="pipe-impl-runner" class="select-input">
+                <option value="ollama_http" selected>ollama_http · 本地有界生成</option>
+                <option value="handoff_pack">handoff_pack · 桌面交接暂停</option>
+                <option value="codex_cli">codex_cli · 严格预算下预熔断</option>
+              </select>
+              <input type="text" id="pipe-impl-model" class="text-input mono input-sm" value="qwen3.5:9b" required />
+            </div>
+
+            <div class="slot-spec-card">
+              <div class="slot-spec-head">
+                <span class="slot-spec-title">2. 修复节点 (fix · 最多回退 2 次)</span>
+              </div>
+              <select id="pipe-fix-runner" class="select-input">
+                <option value="ollama_http" selected>ollama_http · 本地有界修复</option>
+                <option value="handoff_pack">handoff_pack · 桌面交接修复</option>
+                <option value="codex_cli">codex_cli · 严格预算下预熔断</option>
+              </select>
+              <input type="text" id="pipe-fix-model" class="text-input mono input-sm" value="qwen3.5:9b" required />
+            </div>
+
+            <div class="slot-spec-card">
+              <div class="slot-spec-head">
+                <span class="slot-spec-title">3. 审查节点 (review · 阻断回退 1 次)</span>
+              </div>
+              <select id="pipe-rev-runner" class="select-input">
+                <option value="ollama_http" selected>ollama_http · 本地只读审查</option>
+                <option value="handoff_pack">handoff_pack · 人工只读审查</option>
+                <option value="codex_cli">codex_cli · 严格预算下预熔断</option>
+              </select>
+              <input type="text" id="pipe-rev-model" class="text-input mono input-sm" value="qwen3.5:9b" required />
+            </div>
+          </div>
+
+          <!-- Codex Fail-Closed 熔断预警横幅 -->
+          <div class="span-2 codex-failclosed-alert" id="pipe-codex-alert" hidden>
+            <strong>⚠️ 硬预算安全熔断提示（Fail-Closed）：</strong>
+            当前 <code>codex_cli</code> 缺乏单次调用级硬性 Token 与费用上限原语；在 v0.2 硬预算流水线中选择 <code>codex_cli</code> 将在启动外部子进程前立即触发 <code>halted_budget</code> 安全熔断。如需本机自动执行请切换 <code>ollama_http</code>（强制约束 <code>num_ctx</code> / <code>num_predict</code>），如需桌面 Agent 协作请切换 <code>handoff_pack</code>。
+          </div>
+
+          <!-- 五重硬预算熔断配置 -->
+          <div class="span-2 budget-five-grid">
+            <div class="field-group">
+              <label class="field-label" for="pipe-max-steps">总步数硬顶 (steps)</label>
+              <input type="number" id="pipe-max-steps" class="text-input mono input-sm" value="16" min="1" max="10000" required />
+            </div>
+            <div class="field-group">
+              <label class="field-label" for="pipe-max-retries">阶段重试上限 (retries)</label>
+              <input type="number" id="pipe-max-retries" class="text-input mono input-sm" value="3" min="0" max="1000" required />
+            </div>
+            <div class="field-group">
+              <label class="field-label" for="pipe-max-wall">墙钟上限 (秒)</label>
+              <input type="number" id="pipe-max-wall" class="text-input mono input-sm" value="900" min="1" max="604800" step="1" required />
+            </div>
+            <div class="field-group">
+              <label class="field-label" for="pipe-max-tokens">总 Token 硬顶</label>
+              <input type="number" id="pipe-max-tokens" class="text-input mono input-sm" value="32000" min="1" max="1000000000" required />
+            </div>
+            <div class="field-group">
+              <label class="field-label" for="pipe-max-cost">估算费用上限 (USD)</label>
+              <input type="number" id="pipe-max-cost" class="text-input mono input-sm" value="0" min="0" max="1000000" step="0.001" required />
+            </div>
+          </div>
+
+          <div class="span-2 form-submit-row">
+            <span class="blind-shield-note">
+              全部 5 项预算在每次领取与模型预留阶段原子校验，超限立即安全熔断
+            </span>
+            <button type="submit" class="btn btn-primary" id="btn-submit-pipeline">启动 DAG 流水线</button>
+          </div>
+        </form>
+      </div>
+
+      <div id="pipeline-active-container"></div>
+    </section>
+
+    <!-- 视图 4：跨会话项目记忆库（Project Memory） -->
+    <section class="view-panel" id="view-memory" role="tabpanel" aria-labelledby="tab-memory" hidden>
+      <div class="panel ledger-header-bar">
+        <div>
+          <h2 class="panel-title">跨会话项目记忆压缩库</h2>
+          <p class="panel-desc">自动拦截敏感密钥与私密绝对路径，沉淀可跨对话挂载到 AST 切片头部的架构、契约、坑点与决策事实</p>
+        </div>
+        <div class="ledger-controls">
+          <input type="text" id="memory-repo-input" class="text-input mono input-sm" style="width: 280px" placeholder="仓库路径" />
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-load-memory">查询记忆</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-copy-memory-md">复制导出 Markdown</button>
+        </div>
+      </div>
+
+      <div class="memory-layout">
+        <!-- 左侧：一键提炼面板 -->
+        <aside class="panel memory-sidebar">
+          <h3 class="panel-title">一键增量提炼项目记忆</h3>
+          <p class="panel-desc" style="margin-bottom: 12px">从近期提交、盲评胜者补丁或已完成流水线中自动蒸馏高置信度工程事实（按 <code>repo + key</code> 幂等去重）。</p>
+
+          <form id="memory-extract-form" class="stack-form">
+            <div class="field-group">
+              <label class="field-label" for="mem-source-type">提炼来源类型</label>
+              <select id="mem-source-type" class="select-input">
+                <option value="commit">近期 Git 提交 (Commit)</option>
+                <option value="from_run">已揭晓盲评胜者 (Arena Winner)</option>
+                <option value="from_pipeline">已完成 DAG 流水线 (Completed Pipeline)</option>
+              </select>
+            </div>
+
+            <div class="field-group" id="mem-commit-group">
+              <label class="field-label" for="mem-commit-ref">Git 提交引用</label>
+              <input type="text" id="mem-commit-ref" class="text-input mono" value="HEAD" placeholder="HEAD 或提交哈希" />
+            </div>
+
+            <div class="field-group" id="mem-run-group" hidden>
+              <label class="field-label" for="mem-from-run">选择已揭晓获胜盲评轮次</label>
+              <select id="mem-from-run" class="select-input mono"></select>
+            </div>
+
+            <div class="field-group" id="mem-pipe-group" hidden>
+              <label class="field-label" for="mem-from-pipe">选择已完成 DAG 流水线</label>
+              <select id="mem-from-pipe" class="select-input mono"></select>
+            </div>
+
+            <label class="toggle-card" for="mem-use-ollama">
+              <div class="toggle-copy">
+                <span class="toggle-title">启用本机 Ollama 摘要增强</span>
+                <span class="toggle-sub">先脱敏再调用本地 <code>qwen3.5:9b</code>，离线时优雅回退规则提炼</span>
+              </div>
+              <input type="checkbox" id="mem-use-ollama" class="toggle-checkbox" />
+            </label>
+
+            <button type="submit" class="btn btn-primary btn-block" id="btn-extract-memory">
+              <span>执行记忆提炼并去重入库</span>
+            </button>
+          </form>
+
+          <div id="mem-extract-feedback" class="mem-feedback-box" hidden></div>
+        </aside>
+
+        <!-- 右侧：记忆筛选与卡片列表 -->
+        <div class="panel memory-main-card">
+          <div class="preview-toolbar">
+            <div class="category-pills" id="memory-category-pills" role="group" aria-label="按记忆分类筛选">
+              <button type="button" class="cat-pill active" data-action="filter-memory-cat" data-cat="all">全部分类</button>
+              <button type="button" class="cat-pill" data-action="filter-memory-cat" data-cat="architecture">架构 (architecture)</button>
+              <button type="button" class="cat-pill" data-action="filter-memory-cat" data-cat="contract">契约 (contract)</button>
+              <button type="button" class="cat-pill" data-action="filter-memory-cat" data-cat="pitfall">坑点 (pitfall)</button>
+              <button type="button" class="cat-pill" data-action="filter-memory-cat" data-cat="decision">决策 (decision)</button>
+            </div>
+            <span class="badge-count" id="memory-count-badge">0 条活跃记忆</span>
+          </div>
+
+          <div class="memory-list-wrap" id="memory-facts-list"></div>
         </div>
       </div>
     </section>
 
-    <!-- 视图 3：模型效能与成本账本 -->
+    <!-- 视图 5：模型效能与成本账本 -->
     <section class="view-panel" id="view-ledger" role="tabpanel" aria-labelledby="tab-ledger" hidden>
       <div class="panel ledger-header-bar">
         <div>
@@ -427,7 +638,6 @@
         </div>
       </div>
 
-      <!-- 4 项核心聚合指标 -->
       <div class="kpi-grid" id="ledger-kpi-grid">
         <div class="panel kpi-card">
           <span class="kpi-label">已揭晓评测样本</span>
@@ -451,7 +661,6 @@
         </div>
       </div>
 
-      <!-- 原生 SVG 双图表区 -->
       <div class="charts-grid" id="ledger-charts-grid">
         <div class="panel chart-card">
           <div class="chart-card-header">
@@ -482,7 +691,6 @@
         </div>
       </div>
 
-      <!-- 明细分组表 -->
       <div class="panel ledger-table-card">
         <div class="panel-header">
           <h3 class="panel-title">按模型与任务类别聚合明细</h3>
@@ -492,7 +700,7 @@
     </section>
   </main>
 
-  <!-- 只读建议产物与脱敏执行摘要侧滑抽屉 -->
+  <!-- 只读建议产物 / 步骤 Diff 侧滑抽屉 -->
   <div class="drawer-backdrop" id="artifact-drawer-backdrop" hidden>
     <aside class="artifact-drawer" role="dialog" aria-modal="true" aria-labelledby="artifact-drawer-title">
       <div class="artifact-drawer-head">
@@ -501,7 +709,7 @@
           <h3 class="panel-title" id="artifact-drawer-title">候选生成建议预览</h3>
         </div>
         <div class="toolbar-actions">
-          <button type="button" class="btn btn-secondary btn-xs" id="btn-copy-artifact" hidden>复制建议全文</button>
+          <button type="button" class="btn btn-secondary btn-xs" id="btn-copy-artifact" hidden>复制内容</button>
           <button type="button" class="icon-btn" id="btn-close-artifact" aria-label="关闭预览抽屉">✕</button>
         </div>
       </div>

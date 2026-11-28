@@ -1,5 +1,6 @@
 """基于不可变基准提交的候选工作区与补丁回收。"""
 
+import codecs
 import json
 import os
 import re
@@ -38,13 +39,15 @@ def safe_child_path(base: Path, *parts: str, label: str = "受控目录") -> Pat
 
 
 def _decode_git_path(raw: str) -> str:
-    """解析 Git diff 头中的路径（处理常见引号与转义）。"""
+    """解析 Git diff 头中的路径（正确解码 UTF-8 八进制转义与引号包裹）。"""
     path = raw.strip()
     if len(path) >= 2 and path[0] == '"' and path[-1] == '"':
         inner = path[1:-1]
-        # 处理常见转义序列
-        inner = inner.encode("utf-8").decode("unicode_escape")
-        path = inner
+        try:
+            decoded_bytes, _ = codecs.escape_decode(inner.encode("utf-8"))
+            path = decoded_bytes.decode("utf-8", errors="replace")
+        except Exception:
+            path = inner
     if path.startswith(("a/", "b/")):
         path = path[2:]
     return path
@@ -56,9 +59,21 @@ def _validate_patch_relpath(rel: str) -> str:
     if "\0" in rel or rel.startswith("/") or rel.startswith("\\") or "\\" in rel:
         raise ValueError(f"补丁包含越界或非法路径：{rel}")
     parts = Path(rel).parts
-    if not parts or any(p in ("..", "") for p in parts) or parts[0] == ".git":
-        raise ValueError(f"补丁包含越界或非法路径：{rel}")
+    if (not parts or any(p in ("..", "") for p in parts)
+            or ".git" in parts or parts[0] == ".alloy_worktrees"):
+        raise ValueError(f"补丁包含越界或受保护路径：{rel}")
     return Path(*parts).as_posix()
+
+
+def _ensure_no_symlink_ancestors(root: Path, files: list[str]) -> None:
+    """确认补丁涉及的目标路径及其现有父目录均不为符号链接，防止符号链接跳板改写外部文件。"""
+    for rel in files:
+        parts = Path(rel).parts
+        cur = root
+        for part in parts:
+            cur = cur / part
+            if cur.is_symlink():
+                raise ValueError(f"补丁目标路径包含符号链接：{rel}")
 
 
 def _inspect_patch(patch_bytes: bytes) -> list[str]:
@@ -72,8 +87,8 @@ def _inspect_patch(patch_bytes: bytes) -> list[str]:
     seen: set[str] = set()
     for line_bytes in raw.splitlines():
         line = line_bytes.decode("utf-8", errors="replace")
-        if re.match(r"^(?:new file mode|new mode|old mode)\s+120000\b", line):
-            raise ValueError("补丁包含符号链接改动，已拦截")
+        if re.match(r"^(?:new (?:file )?mode|old mode|index [^ ]+)\s+(?:120000|160000)\b", line):
+            raise ValueError("补丁包含符号链接或子模块改动，已拦截")
         candidate_paths: list[str] = []
         if line.startswith("diff --git "):
             rest = line[len("diff --git "):]
@@ -85,7 +100,7 @@ def _inspect_patch(patch_bytes: bytes) -> list[str]:
             target = line[4:].split("\t", 1)[0].strip()
             if target != "/dev/null":
                 candidate_paths.append(_decode_git_path(target))
-        elif line.startswith("rename from ") or line.startswith("rename to ") or line.startswith("copy to "):
+        elif line.startswith(("rename from ", "rename to ", "copy from ", "copy to ")):
             candidate_paths.append(_decode_git_path(line.split(" ", 2)[2]))
         for item in candidate_paths:
             clean = _validate_patch_relpath(item)
@@ -138,6 +153,7 @@ def preview_apply_patch(repo_path: str | Path, patch_bytes: bytes) -> dict:
     if raw is None:
         raise ValueError("补丁内容必须是字节串")
     files = _inspect_patch(raw)
+    _ensure_no_symlink_ancestors(root, files)
     dirty = _dirty_worktree_files(root)
     if dirty:
         preview_list = ", ".join(dirty[:10]) + (" 等" if len(dirty) > 10 else "")

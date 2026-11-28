@@ -331,3 +331,21 @@ python3 alloy_cli.py memory prune "$fact_id"
 python3 alloy_cli.py arena apply "$run_id" --dry-run
 python3 alloy_cli.py arena apply "$run_id" --confirm
 ```
+
+### 7.5 v0.2 HTTP API 扩展契约（`alloy/server.py`）
+
+全量 `/api/*` 端点统一强制校验回环 `Host` 头、非 `GET`/`HEAD` 写操作（含 `POST`、`DELETE`）同源 `Origin` / `Sec-Fetch-Site` 防 CSRF，以及 1 MiB 请求体上限：
+
+| 方法与路径 | 说明 |
+| --- | --- |
+| `GET /api/repo/inspect?repo=...` | 返回仓库分支、HEAD 及多语言符号树（`Py` / `JS` / `TS` / `Swift` / `C++`）与 `language_counts`。 |
+| `POST /api/slice` | 支持 `include_memory: bool` 与多语言目标切片，返回 `memory_hits` 及每文件语言徽章。 |
+| `POST /api/arena/runs/{id}/apply` | 胜者补丁预检与三方应用，默认 `dry_run: true`（零修改预检），显式传 `dry_run: false` 执行 `git apply --3way`。 |
+| `GET /api/pipelines/template` | 返回默认五阶段条件 DAG 模板与五重硬预算基线。 |
+| `GET /api/pipelines` / `POST /api/pipelines` | 查询流水线列表或创建异步 DAG 流水线（`201 Created`）。 |
+| `GET /api/pipelines/{id}[?step=<seq>]` | 查询流水线状态、五项预算消耗、步骤列表及可选单步 `step_diff`。 |
+| `POST /api/pipelines/{id}/resume` | 恢复 `awaiting_handoff` / `interrupted` 流水线，支持 `step` 乐观校验与人工审查 `review_result: {blocking, comments}`。 |
+| `POST /api/pipelines/{id}/cancel` / `cleanup` | 单线安全取消或回收隔离 `.alloy_worktrees/pipe_<id>` 工作区。 |
+| `GET /api/memory?repo=...` / `POST /api/memory` | 按分类查询活跃记忆与 Markdown 导出，或手动写入经脱敏与防注入校验的事实。 |
+| `POST /api/memory/extract` | 从 `commit`、`from_run`（已揭晓胜者）或 `from_pipeline`（已完成流水线）一键提炼去重入库。 |
+| `DELETE /api/memory/{fact_id}` | 停用或移除指定过期记忆条目。 |
