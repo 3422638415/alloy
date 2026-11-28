@@ -764,3 +764,9 @@ OK
 ```
 
   - 真实浏览器双主题验收：内置 `webview_browser` 因宿主 Electron 环境返回 `ISOLATED_WORLD_UNAVAILABLE` 受阻后，使用本机 Google Chrome（`--headless=new` + CDP，`1440×980 @2x`）实测浅色/深色双主题下的智能路由推荐卡片、4 策略切换与「一键用推荐组合发起盲评」预填闭环，顶栏单行 `53px` 零挤压折行，生成 4 张高清截图逐张核验通过，全程 Console 错误数为 `0`。
+
+## 2026-11-28 — v1.0.1 实战修复：人工交接节点默认超时跟随全局墙钟预算
+
+- **问题根因**：真机实战演练 DAG 交接流水线时发现，`Node.timeout` 统一默认 `60s`，导致 `handoff_pack` 节点未显式配置 `timeout` 时在等待人工/桌面 Agent 改码超过 60 秒即触发 `halted_timeout`。
+- **最小修复**：在 `alloy/pipeline_models.py` 的 `validate()` 中，当 `runner_type == "handoff_pack"` 且未显式传入 `timeout` 时，默认继承 `min(budget.max_wall_seconds, 86400)`；显式传入 `timeout` 时仍严格尊重显式值。
+- **回归验证**：在 `tests/test_pipeline.py` 新增 `test_handoff_default_timeout_follows_wall_budget_unless_overridden`，全量 127 项自动化测试通过。

@@ -274,6 +274,32 @@ class PipelineTests(RepositoryTest):
             self.pipe.resume(rid)
         self.model.assert_not_called()
 
+    def test_handoff_default_timeout_follows_wall_budget_unless_overridden(self):
+        self.spec["nodes"][1]["runner_type"] = "handoff_pack"
+        self.spec["budget"]["max_wall_seconds"] = 900
+        rid = self.create()
+        self.assertEqual(self.drain(rid)["status"], "awaiting_handoff")
+        # 模拟人工交接等待 150 秒（大于自动节点默认 60s，但仍在 900s 墙钟内）：不得误熔断
+        self.db.conn.execute(
+            "UPDATE pipeline_steps SET started_at=? WHERE run_id=? AND seq=2",
+            (time.time() - 150, rid),
+        )
+        self.assertEqual(self.pipe.status(rid)["status"], "awaiting_handoff")
+        self.pipe.cleanup(rid)
+
+        # 若节点显式指定 timeout，仍严格按显式超时熔断
+        self.spec["nodes"][1]["timeout"] = 30
+        rid2 = self.create()
+        self.assertEqual(self.drain(rid2)["status"], "awaiting_handoff")
+        self.db.conn.execute(
+            "UPDATE pipeline_steps SET started_at=? WHERE run_id=? AND seq=2",
+            (time.time() - 45, rid2),
+        )
+        halted = self.pipe.status(rid2)
+        self.assertEqual(halted["status"], "halted_timeout")
+        self.assertIn("人工交接节点超时", halted["reason"])
+        self.pipe.cleanup(rid2)
+
 
 class BoundedRunnerTests(RepositoryTest):
     def test_provider_limits_and_local_weight_check(self):

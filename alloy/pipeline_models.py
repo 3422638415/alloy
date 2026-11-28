@@ -115,7 +115,11 @@ def validate(spec) -> Graph:
     nodes = {}
     for raw in spec["nodes"]:
         _fields(raw, {"id","kind"}, set(Node.__dataclass_fields__) - {"id","kind"})
-        node = Node(**raw)
+        node_kwargs = dict(raw)
+        if "timeout" not in node_kwargs and node_kwargs.get("runner_type") == "handoff_pack":
+            # 人工/桌面交接节点默认跟随全局墙钟预算（上限 86400s），避免沿用自动节点 60s 误熔断
+            node_kwargs["timeout"] = min(budget.max_wall_seconds, 86400)
+        node = Node(**node_kwargs)
         if (not isinstance(node.id, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,47}", node.id)
                 or node.id == "completed" or node.id in nodes):
             raise ValueError("节点 ID 无效或重复")
