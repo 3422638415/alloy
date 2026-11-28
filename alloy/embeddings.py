@@ -8,13 +8,13 @@ import operator
 from pathlib import Path
 import sys
 
-from .models import now
+from .models import MAX_EMBED_DIM, now
 from .runners.ollama_http import DEFAULT_EMBED_MODEL, EMBED_MAX_TEXT_CHARS, OllamaHttpRunner
 from .storage import Storage
 
 DEFAULT_RRF_K = 60
 DEFAULT_MIN_SEMANTIC_SCORE = 0.25
-MAX_VECTOR_DIM = 8192
+MAX_VECTOR_DIM = MAX_EMBED_DIM
 
 
 def content_hash(text: str) -> str:
@@ -33,27 +33,26 @@ def sanitize_for_embedding(text: str, repo_path: Path | str | None = None) -> st
 
 def l2_normalize(vector: list[float] | tuple[float, ...] | array) -> list[float]:
     """对向量执行 L2 归一化，便于后续直接以点积计算余弦相似度。"""
-    if not vector:
-        raise ValueError("向量不能为空")
-    values: list[float] = []
-    sq_sum = 0.0
-    for item in vector:
-        val = float(item)
-        if not math.isfinite(val):
-            raise ValueError("向量包含非法非有限数值")
-        values.append(val)
-        sq_sum += val * val
-    norm = math.sqrt(sq_sum)
-    if norm <= 1e-12:
+    if not 1 <= len(vector) <= MAX_EMBED_DIM:
+        raise ValueError("向量维度超出范围")
+    try:
+        values = [float(item) for item in vector]
+    except (TypeError, OverflowError):
+        raise ValueError("向量数值无效") from None
+    if not all(map(math.isfinite, values)):
+        raise ValueError("向量包含非有限数值")
+    scale = max(map(abs, values))
+    if not scale:
         raise ValueError("零向量无法执行 L2 归一化")
-    inv = 1.0 / norm
-    return [val * inv for val in values]
+    scaled = [v / scale for v in values]
+    norm = math.hypot(*scaled)
+    return [v / norm for v in scaled]
 
 
 def encode_vector(vector: list[float] | tuple[float, ...]) -> tuple[int, bytes]:
     """将向量 L2 归一化并以小端 float32 array('f') 紧凑编码为二进制 BLOB。"""
-    if len(vector) > MAX_VECTOR_DIM:
-        raise ValueError(f"向量维度超过安全上限 {MAX_VECTOR_DIM}")
+    if len(vector) > MAX_EMBED_DIM:
+        raise ValueError(f"向量维度超过安全上限 {MAX_EMBED_DIM}")
     normalized = l2_normalize(vector)
     arr = array("f", normalized)
     if sys.byteorder != "little":
@@ -63,12 +62,14 @@ def encode_vector(vector: list[float] | tuple[float, ...]) -> tuple[int, bytes]:
 
 def decode_vector(dim: int, blob: bytes) -> array:
     """从 SQLite BLOB 解码为本机字节序 float32 array('f')。"""
-    if dim <= 0 or dim > MAX_VECTOR_DIM or len(blob) != dim * 4:
+    if not 1 <= dim <= MAX_EMBED_DIM or len(blob) != dim * 4:
         raise ValueError("向量缓存维度越界或与字节长度不匹配")
     arr = array("f")
     arr.frombytes(blob)
     if sys.byteorder != "little":
         arr.byteswap()
+    if not math.isclose(math.hypot(*arr), 1., rel_tol=1e-5):
+        raise ValueError("缓存未包含有限的单位向量")
     return arr
 
 
@@ -135,6 +136,9 @@ def embed_texts(
                 seen_missing.add(h)
                 missing_order.append((h, text))
 
+    dims = {len(v) for v in decoded_by_hash.values()}
+    if len(dims) > 1:
+        return EmbeddingBatch(None, False, model, cache_hits, cache_misses, "缓存向量维度不一致")
     if missing_order:
         client = runner or OllamaHttpRunner(timeout=timeout)
         raw_vectors = client.embed([t for _, t in missing_order], model=model, timeout=timeout)
@@ -147,17 +151,19 @@ def embed_texts(
         for (h, _), raw_vec in zip(missing_order, raw_vectors):
             try:
                 dim, blob = encode_vector(raw_vec)
+                dims.add(dim)
+                if len(dims) > 1:
+                    raise ValueError("同模型嵌入向量维度不一致")
                 decoded_by_hash[h] = decode_vector(dim, blob)
                 to_store.append((h, model, dim, blob, ts))
             except ValueError as exc:
                 return EmbeddingBatch(None, False, model, cache_hits, cache_misses, f"嵌入向量校验失败：{exc}")
 
         if db is not None and to_store:
-            if db.conn.in_transaction:
+            try:
                 db.put_embeddings(to_store)
-            else:
-                with db.transaction():
-                    db.put_embeddings(to_store)
+            except ValueError as exc:
+                return EmbeddingBatch(None, False, model, cache_hits, cache_misses, str(exc))
 
     ordered = [decoded_by_hash[h] for h in hashes]
     return EmbeddingBatch(ordered, True, model, cache_hits, cache_misses, None)

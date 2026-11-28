@@ -8,6 +8,7 @@ from collections.abc import Callable
 from http.client import HTTPException, HTTPConnection
 from urllib.error import HTTPError, URLError
 
+from ..models import MAX_EMBED_DIM
 from ..process import cancel_scope
 from .base import Runner, RunnerResult, RunnerTask
 
@@ -57,15 +58,21 @@ def _decode(raw: bytes, *, max_bytes: int = MAX_RESPONSE_BYTES) -> dict:
 
 
 def _validate_vector(vec) -> list[float] | None:
-    """校验单条嵌入向量为非空、维度有界的有限数值列表。"""
-    if not isinstance(vec, list) or not vec or len(vec) > 8192:
+    """校验单条嵌入向量为非空、维度有界且非全零的有限数值列表。"""
+    if not isinstance(vec, list) or not 1 <= len(vec) <= MAX_EMBED_DIM:
         return None
     cleaned: list[float] = []
     for item in vec:
-        if type(item) not in (int, float) or not math.isfinite(item):
+        if type(item) not in (int, float):
             return None
-        cleaned.append(float(item))
-    return cleaned
+        try:
+            value = float(item)
+        except OverflowError:
+            return None
+        if not math.isfinite(value):
+            return None
+        cleaned.append(value)
+    return cleaned if any(cleaned) else None
 
 
 def _error_detail(exc: Exception) -> tuple[int, str]:

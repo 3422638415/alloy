@@ -568,7 +568,7 @@ OK
   - 完整融入切片器 `bge-m3` 混合召回/缓存命中胶囊条、记忆库 iOS 搜索栏与混合召回徽章、以及效能账本「模型路由统计准备度」卡片（`sample_count < 3` 明确标注 `样本不足 (<3) · 不武断推荐`）。
 - **跨模型安全与开源合规终审修复**：
   1. `start.command`：新增 `ALLOY_PORT` `1..65535` 纯十进制整数校验防止环境变量 URL 污染，健康探测使用 `ProxyHandler({})` 强制直连回环防系统代理劫持；
-  2. `alloy/embeddings.py` & `alloy/runners/ollama_http.py`：`sanitize_for_embedding()` 先预截断至 `8000` 字符防超长输入正则阻塞，并为 `encode_vector` / `decode_vector` / `_validate_vector` 增加 `MAX_VECTOR_DIM = 8192` 边界保护；
+  2. `alloy/embeddings.py` & `alloy/runners/ollama_http.py`：`sanitize_for_embedding()` 先预截断至 `8000` 字符防超长输入正则阻塞，并为 `encode_vector` / `decode_vector` / `_validate_vector` 增加维度上限保护；
   3. `alloy/slicer.py` & `alloy/server.py`：补齐语义候选扫描的 `_check_cancel()` 取消检查，拦截超长（`> 1000`）或含 `\x00` 控制字符的 `query_hint` / `query`；
   4. `.gitignore` & `README.md`：完善 `.DS_Store` / 日志 / 覆盖率忽略规则，净化快速开始示例路径，全仓 Git 跟踪文件扫描确认零密钥、零个人隐私路径与零临时数据残留。
 - **全量测试与浅/深双主题浏览器实测结果**：
@@ -582,3 +582,155 @@ OK
 ```
 
   - 启动 `127.0.0.1:8788` 执行真实浏览器端到端验收：内置 `webview_browser` 因宿主 Electron 环境返回 `ISOLATED_WORLD_UNAVAILABLE` 受阻后，使用本机 Google Chrome（`--headless=new` + 原生 CDP，`1440×940 @2x`）与本机在线 `bge-m3:latest` 实测浅色模式五大视图与深色模式切换/刷新持久化，顶栏单行 `53px` 零挤压折行，生成 8 张高清双主题渲染截图经逐张视觉核验对比度优异，全程浏览器 Console 错误数为 `0`。
+
+## 2026-11-28 · v1.0 账本路由与内核故障注入
+
+工作区 `alloy-v1-router`，分支 `feat/v1.0-router-chaos`，基线 `e811e0c`。新增只读推荐命令、模型与强度组合的分层评分、UCB 挑战者，以及供 Carbon 映射的第 9 节接口契约。
+
+| 检查 | 修复或观测 |
+| --- | --- |
+| 账本隔离与排序 | 未揭晓的记录无法影响候选名称、先验、样本数或挑战者。9 项路由测试覆盖冷启动、两层历史借用、四种偏好、可用性与只读 CLI。 |
+| 嵌入与缓存 | 修复零向量通过传输校验、超大有限数平方溢出、损坏单位向量被当作命中，以及同一模型发生跨批维度漂移的问题。每条最多 16384 维，缩放后归一化。用一个写事务确认模型维度并写入整批；两个不同维度的首写者只有一个成功。 |
+| 流水线与文本补丁 | 自动节点在 Git 预检前校验 UTF-8、二进制标记、普通文件模式和路径范围。保留 Git 生成的普通空格文件名。非法模型文本使当前步失败，记录实测用量，工作区与主仓文件一致。 |
+| 切片与记忆 | 超过 16384 字符的单行触发文件原文降级，作用域递归最多 64 层。记忆入口规范化 Unicode 并检查折行标记；记忆来源标识在模型增强与返回前统一脱敏，隐私路径匹配支持大小写变体。 |
+| 预算、恢复与取消 | 剩 1 token 或付费节点剩 0 微美元时，模型调用数为零。模拟子进程在预留后直接退出（退出码 41），两次启动调度器均保留同一中断步骤与预留量。四线程竞争同一交接步骤的恢复和取消，取消状态保持，清理后主仓文件仍与基线一致。 |
+| SQLite 八表并发 | 八个独立连接从同一屏障启动，各执行八轮操作，覆盖共享缓存键、切片写入、提交记忆提炼、盲评账本读写、推荐查询及流水线推进。核验表计数、外键与 quick_check。该结果对应临时库的实测负载。 |
+
+在空临时目录运行 `python3 alloy_cli.py --data-dir <临时目录>/cold ledger recommend --category 修复 --bias balanced`，读取本机版本与模型目录。结果摘要为 `{"exit_code":0,"created":false,"count":4,"recommended":"qwen3.5:9b","sample_count":0,"exploration_recommended":true}`。其中 `created` 表示是否创建数据目录；首位来自冷启动偏好，没有历史胜场。测试中的模型回复全部使用替身。
+
+另将八表混合读写、交接恢复与取消竞争、不同维度并发首写三项测试连续执行 5 轮，每轮退出码均为 0。
+
+<details>
+<summary>全量验收逐项原始输出（122 项）</summary>
+
+```text
+$ python3 -m unittest discover -s tests -v
+test_arena_apply_blocks_symlinked_patch_file_and_tie_runs (test_arena.ArenaTests.test_arena_apply_blocks_symlinked_patch_file_and_tie_runs) ... ok
+test_arena_apply_winner_patch_dirty_guard_dry_run_and_confirm (test_arena.ArenaTests.test_arena_apply_winner_patch_dirty_guard_dry_run_and_confirm) ... ok
+test_blind_collect_retry_decide_patch_cleanup_and_ledger (test_arena.ArenaTests.test_blind_collect_retry_decide_patch_cleanup_and_ledger) ... ok
+test_blind_run_metadata_matching_candidate_names (test_arena.ArenaTests.test_blind_run_metadata_matching_candidate_names) ... ok
+test_cli_slice_markdown_and_storage (test_arena.ArenaTests.test_cli_slice_markdown_and_storage) ... ok
+test_early_decision_fails_cleanup_does_not_reveal (test_arena.ArenaTests.test_early_decision_fails_cleanup_does_not_reveal) ... ok
+test_run_lock_keeps_concurrent_cleanup_out (test_arena.ArenaTests.test_run_lock_keeps_concurrent_cleanup_out) ... ok
+test_setup_failure_rolls_back_worktrees (test_arena.ArenaTests.test_setup_failure_rolls_back_worktrees) ... ok
+test_tie_and_discard_and_freeform_identity_redaction (test_arena.ArenaTests.test_tie_and_discard_and_freeform_identity_redaction) ... ok
+test_auto_patch_accepts_only_bounded_text_and_regular_files (test_chaos_audit.ChaosAuditTests.test_auto_patch_accepts_only_bounded_text_and_regular_files) ... ok
+test_cache_dimension_change_falls_back_atomically (test_chaos_audit.ChaosAuditTests.test_cache_dimension_change_falls_back_atomically) ... ok
+test_concurrent_resume_cancel_single_transition (test_chaos_audit.ChaosAuditTests.test_concurrent_resume_cancel_single_transition) ... ok
+test_eight_table_concurrent_mixed_workload (test_chaos_audit.ChaosAuditTests.test_eight_table_concurrent_mixed_workload) ... ok
+test_git_diff_with_spaces_keeps_the_exact_filename (test_chaos_audit.ChaosAuditTests.test_git_diff_with_spaces_keeps_the_exact_filename) ... ok
+test_invalid_model_text_ends_step_before_acceptance (test_chaos_audit.ChaosAuditTests.test_invalid_model_text_ends_step_before_acceptance) ... ok
+test_memory_normalization_and_source_privacy (test_chaos_audit.ChaosAuditTests.test_memory_normalization_and_source_privacy) ... ok
+test_multilang_extreme_sources_preserve_budget (test_chaos_audit.ChaosAuditTests.test_multilang_extreme_sources_preserve_budget) ... ok
+test_one_token_and_zero_micros_never_dispatch (test_chaos_audit.ChaosAuditTests.test_one_token_and_zero_micros_never_dispatch) ... ok
+test_racing_first_writers_agree_on_model_dimension (test_chaos_audit.ChaosAuditTests.test_racing_first_writers_agree_on_model_dimension) ... ok
+test_transport_vectors_and_float32_cache (test_chaos_audit.ChaosAuditTests.test_transport_vectors_and_float32_cache) ... ok
+test_worker_exit_keeps_reservation_without_automatic_replay (test_chaos_audit.ChaosAuditTests.test_worker_exit_keeps_reservation_without_automatic_replay) ... ok
+test_cancel_blocking_local_http_request (test_dispatcher.DispatchTests.test_cancel_blocking_local_http_request) ... ok
+test_cli_models_alias_and_status (test_dispatcher.DispatchTests.test_cli_models_alias_and_status) ... ok
+test_concurrent_first_open_migrates_in_wal (test_dispatcher.DispatchTests.test_concurrent_first_open_migrates_in_wal) ... ok
+test_detached_cli_pool_is_shared_across_rounds (test_dispatcher.DispatchTests.test_detached_cli_pool_is_shared_across_rounds) ... ok
+test_failure_and_timeout_do_not_leak_or_block_reveal (test_dispatcher.DispatchTests.test_failure_and_timeout_do_not_leak_or_block_reveal) ... ok
+test_legacy_database_migrates_without_losing_patch (test_dispatcher.DispatchTests.test_legacy_database_migrates_without_losing_patch) ... ok
+test_mixed_manual_collect_during_execution_and_cleanup (test_dispatcher.DispatchTests.test_mixed_manual_collect_during_execution_and_cleanup) ... ok
+test_ollama_artifact_and_metrics_survive_manual_collection (test_dispatcher.DispatchTests.test_ollama_artifact_and_metrics_survive_manual_collection) ... ok
+test_recovery_never_redispatches_previously_claimed_slot (test_dispatcher.DispatchTests.test_recovery_never_redispatches_previously_claimed_slot) ... ok
+test_rejected_specs_and_tagged_model (test_dispatcher.DispatchTests.test_rejected_specs_and_tagged_model) ... ok
+test_second_executor_cannot_recover_a_live_claim (test_dispatcher.DispatchTests.test_second_executor_cannot_recover_a_live_claim) ... ok
+test_stop_worker_cancels_inflight_tasks (test_dispatcher.DispatchTests.test_stop_worker_cancels_inflight_tasks) ... ok
+test_suggestion_rejects_redirected_output_directory (test_dispatcher.DispatchTests.test_suggestion_rejects_redirected_output_directory) ... ok
+test_two_codex_slots_overlap_and_collect_once (test_dispatcher.DispatchTests.test_two_codex_slots_overlap_and_collect_once) ... ok
+test_memory_semantic_recall_and_slice_semantic_assist_with_budget_and_cache (test_embeddings.EmbeddingAndHybridTests.test_memory_semantic_recall_and_slice_semantic_assist_with_budget_and_cache) ... ok
+test_ollama_embed_batching_truncation_404_fallback_and_offline_safety (test_embeddings.EmbeddingAndHybridTests.test_ollama_embed_batching_truncation_404_fallback_and_offline_safety) ... ok
+test_route_stats_confidence_tiers_and_cli_entries (test_embeddings.EmbeddingAndHybridTests.test_route_stats_confidence_tiers_and_cli_entries) ... ok
+test_rrf_hybrid_ranking_and_offline_fallback (test_embeddings.EmbeddingAndHybridTests.test_rrf_hybrid_ranking_and_offline_fallback) ... ok
+test_sha256_incremental_cache_zero_repeat_http_and_sensitive_scrubbing (test_embeddings.EmbeddingAndHybridTests.test_sha256_incremental_cache_zero_repeat_http_and_sensitive_scrubbing) ... ok
+test_v01_four_table_upgrade_to_eight_tables_lossless (test_embeddings.EmbeddingAndHybridTests.test_v01_four_table_upgrade_to_eight_tables_lossless) ... ok
+test_vector_l2_normalization_blob_codec_and_cosine_precision (test_embeddings.EmbeddingAndHybridTests.test_vector_l2_normalization_blob_codec_and_cosine_precision) ... ok
+test_commit_extract_dedup_overwrite_and_cli_lifecycle (test_memory.MemoryTests.test_commit_extract_dedup_overwrite_and_cli_lifecycle) ... ok
+test_extract_from_arena_winner_pipeline_and_optional_ollama (test_memory.MemoryTests.test_extract_from_arena_winner_pipeline_and_optional_ollama) ... ok
+test_sensitive_redaction_and_privacy_path_blocking (test_memory.MemoryTests.test_sensitive_redaction_and_privacy_path_blocking) ... ok
+test_slice_with_memory_matches_max_8_active_facts_within_budget (test_memory.MemoryTests.test_slice_with_memory_matches_max_8_active_facts_within_budget) ... ok
+test_v01_four_table_upgrade_to_seven_tables_lossless (test_memory.MemoryTests.test_v01_four_table_upgrade_to_seven_tables_lossless) ... ok
+test_asi_jsx_out_of_line_cpp_method_unbalanced_and_symlink_guards (test_multilang_slicer.MultiLangSlicerTests.test_asi_jsx_out_of_line_cpp_method_unbalanced_and_symlink_guards) ... ok
+test_cpp_namespace_class_raw_string_and_double_colon_target (test_multilang_slicer.MultiLangSlicerTests.test_cpp_namespace_class_raw_string_and_double_colon_target) ... ok
+test_js_ts_arrow_function_template_braces_dependencies_callers_and_tests (test_multilang_slicer.MultiLangSlicerTests.test_js_ts_arrow_function_template_braces_dependencies_callers_and_tests) ... ok
+test_swift_struct_extension_nested_comments_raw_string_and_callers (test_multilang_slicer.MultiLangSlicerTests.test_swift_struct_extension_nested_comments_raw_string_and_callers) ... ok
+test_provider_limits_and_local_weight_check (test_pipeline.BoundedRunnerTests.test_provider_limits_and_local_weight_check) ... ok
+test_cancel_running_test_and_wall_timeout (test_pipeline.PipelineTests.test_cancel_running_test_and_wall_timeout) ... ok
+test_cli_handoff_review_and_cleanup (test_pipeline.PipelineTests.test_cli_handoff_review_and_cleanup) ... ok
+test_cost_metering_and_exact_exhaustion_skips_next_node (test_pipeline.PipelineTests.test_cost_metering_and_exact_exhaustion_skips_next_node) ... ok
+test_declaration_rejects_cycles_and_unknown_parameters (test_pipeline.PipelineTests.test_declaration_rejects_cycles_and_unknown_parameters) ... ok
+test_failed_test_feedback_and_fix (test_pipeline.PipelineTests.test_failed_test_feedback_and_fix) ... ok
+test_first_pass_and_owned_cleanup (test_pipeline.PipelineTests.test_first_pass_and_owned_cleanup) ... ok
+test_handoff_resume_after_reopen (test_pipeline.PipelineTests.test_handoff_resume_after_reopen) ... ok
+test_long_failure_log_keeps_final_error_for_fix (test_pipeline.PipelineTests.test_long_failure_log_keeps_final_error_for_fix) ... ok
+test_manual_wait_counts_toward_wall_deadline (test_pipeline.PipelineTests.test_manual_wait_counts_toward_wall_deadline) ... ok
+test_node_timeout_halts_without_retry (test_pipeline.PipelineTests.test_node_timeout_halts_without_retry) ... ok
+test_only_explicit_resume_replays_interrupted_work (test_pipeline.PipelineTests.test_only_explicit_resume_replays_interrupted_work) ... ok
+test_preflight_token_cost_steps_and_retry_guards (test_pipeline.PipelineTests.test_preflight_token_cost_steps_and_retry_guards) ... ok
+test_read_only_review_blocks_invalid_or_changed_handoff (test_pipeline.PipelineTests.test_read_only_review_blocks_invalid_or_changed_handoff) ... ok
+test_review_backedge_once (test_pipeline.PipelineTests.test_review_backedge_once) ... ok
+test_unmetered_provider_and_missing_usage_fail_closed (test_pipeline.PipelineTests.test_unmetered_provider_and_missing_usage_fail_closed) ... ok
+test_v01_migration_preserves_history_and_foreign_keys (test_pipeline.PipelineTests.test_v01_migration_preserves_history_and_foreign_keys) ... ok
+test_bias_changes_leader (test_router.RouterTests.test_bias_changes_leader) ... ok
+test_blind_round_has_no_influence_and_probe_filters (test_router.RouterTests.test_blind_round_has_no_influence_and_probe_filters) ... ok
+test_cold_start_and_empty_availability (test_router.RouterTests.test_cold_start_and_empty_availability) ... ok
+test_explicit_backend_allowlist_uses_only_revealed_models (test_router.RouterTests.test_explicit_backend_allowlist_uses_only_revealed_models) ... ok
+test_hierarchy_and_fractional_results (test_router.RouterTests.test_hierarchy_and_fractional_results) ... ok
+test_missing_telemetry_and_local_generation_catalog (test_router.RouterTests.test_missing_telemetry_and_local_generation_catalog) ... ok
+test_new_category_borrows_effort_history_without_counting_it_locally (test_router.RouterTests.test_new_category_borrows_effort_history_without_counting_it_locally) ... ok
+test_one_win_and_ucb_challenger (test_router.RouterTests.test_one_win_and_ucb_challenger) ... ok
+test_probe_failure_and_cli_readonly (test_router.RouterTests.test_probe_failure_and_cli_readonly) ... ok
+test_exec_dispatch_uses_worktree_model_and_stdin (test_runners.CodexTests.test_exec_dispatch_uses_worktree_model_and_stdin) ... ok
+test_exec_reports_timeout_and_nonzero_exit (test_runners.CodexTests.test_exec_reports_timeout_and_nonzero_exit) ... ok
+test_missing_codex_skips_process (test_runners.CodexTests.test_missing_codex_skips_process) ... ok
+test_probe_mac_app_fallback_runs_version_with_limits (test_runners.CodexTests.test_probe_mac_app_fallback_runs_version_with_limits) ... ok
+test_review_defaults_to_uncommitted_and_supports_custom_stdin (test_runners.CodexTests.test_review_defaults_to_uncommitted_and_supports_custom_stdin) ... ok
+test_spawn_error_uses_fixed_diagnostic (test_runners.CodexTests.test_spawn_error_uses_fixed_diagnostic) ... ok
+test_unusable_executable_is_reported_as_unavailable (test_runners.CodexTests.test_unusable_executable_is_reported_as_unavailable) ... ok
+test_generate_dispatch_uses_model_prompt_and_reports_usage (test_runners.OllamaTests.test_generate_dispatch_uses_model_prompt_and_reports_usage) ... ok
+test_http_error_closes_body_and_keeps_raw_error_private (test_runners.OllamaTests.test_http_error_closes_body_and_keeps_raw_error_private) ... ok
+test_offline_probe_and_generate_return_sanitized_diagnostics (test_runners.OllamaTests.test_offline_probe_and_generate_return_sanitized_diagnostics) ... ok
+test_ollama_timeout_is_reported (test_runners.OllamaTests.test_ollama_timeout_is_reported) ... ok
+test_probe_lists_models_and_preserves_health_fields (test_runners.OllamaTests.test_probe_lists_models_and_preserves_health_fields) ... ok
+test_stream_reads_chunks_and_final_metrics (test_runners.OllamaTests.test_stream_reads_chunks_and_final_metrics) ... ok
+test_truncated_stream_or_protocol_error_is_a_failure (test_runners.OllamaTests.test_truncated_stream_or_protocol_error_is_a_failure) ... ok
+test_stdin_and_each_output_limit (test_runners.ProcessInputTests.test_stdin_and_each_output_limit) ... ok
+test_timeout_kills_group_and_keeps_partial_output (test_runners.ProcessInputTests.test_timeout_kills_group_and_keeps_partial_output) ... ok
+test_cli_health_is_read_only (test_runners.RegistryTests.test_cli_health_is_read_only) ... ok
+test_registry_exposes_all_runner_types_and_probes_automated_backends (test_runners.RegistryTests.test_registry_exposes_all_runner_types_and_probes_automated_backends) ... ok
+test_artifact_endpoint_redacts_before_reveal_and_cancel_endpoint (test_server.ServerIntegrationTests.test_artifact_endpoint_redacts_before_reveal_and_cancel_endpoint) ... ok
+test_blind_arena_redaction_reveal_patch_ledger_and_cleanup (test_server.ServerIntegrationTests.test_blind_arena_redaction_reveal_patch_ledger_and_cleanup) ... ok
+test_cli_serve_graceful_sigint_shutdown (test_server.ServerIntegrationTests.test_cli_serve_graceful_sigint_shutdown) ... ok
+test_dns_rebinding_csrf_and_input_hardening (test_server.ServerIntegrationTests.test_dns_rebinding_csrf_and_input_hardening) ... ok
+test_health_static_offline_purity_and_traversal_defense (test_server.ServerIntegrationTests.test_health_static_offline_purity_and_traversal_defense) ... ok
+test_loopback_host_security_enforcement (test_server.ServerIntegrationTests.test_loopback_host_security_enforcement) ... ok
+test_repo_inspect_and_slice_lifecycle (test_server.ServerIntegrationTests.test_repo_inspect_and_slice_lifecycle) ... ok
+test_slot_specs_poll_and_server_shutdown_cancels_its_run (test_server.ServerIntegrationTests.test_slot_specs_poll_and_server_shutdown_cancels_its_run) ... ok
+test_v02_arena_winner_dry_run_and_three_way_apply_guard (test_server.ServerIntegrationTests.test_v02_arena_winner_dry_run_and_three_way_apply_guard) ... ok
+test_v02_multilang_slice_memory_extract_delete_and_injection_guard (test_server.ServerIntegrationTests.test_v02_multilang_slice_memory_extract_delete_and_injection_guard) ... ok
+test_v02_pipeline_api_lifecycle_review_diff_guard_and_budget_halt (test_server.ServerIntegrationTests.test_v02_pipeline_api_lifecycle_review_diff_guard_and_budget_halt) ... ok
+test_v02_pipeline_untrusted_patch_and_symlink_escape_defense (test_server.ServerIntegrationTests.test_v02_pipeline_untrusted_patch_and_symlink_escape_defense) ... ok
+test_validation_and_error_json_contract (test_server.ServerIntegrationTests.test_validation_and_error_json_contract) ... ok
+test_budget_counts_headers_and_stack_priority (test_slicer.SliceTests.test_budget_counts_headers_and_stack_priority) ... ok
+test_constructor_method_and_decorator_dependencies (test_slicer.SliceTests.test_constructor_method_and_decorator_dependencies) ... ok
+test_nested_decorated_target_alias_callers_and_tests (test_slicer.SliceTests.test_nested_decorated_target_alias_callers_and_tests) ... ok
+test_reject_escape_and_skip_symlink (test_slicer.SliceTests.test_reject_escape_and_skip_symlink) ... ok
+test_syntax_error_file_and_invalid_symbol (test_slicer.SliceTests.test_syntax_error_file_and_invalid_symbol) ... ok
+test_transaction_rollback_and_reopen_aggregate (test_storage.StorageTests.test_transaction_rollback_and_reopen_aggregate) ... ok
+test_changed_checkout_is_never_force_removed (test_worktree.TreeTests.test_changed_checkout_is_never_force_removed) ... ok
+test_child_environment_and_separate_git_diagnostics (test_worktree.TreeTests.test_child_environment_and_separate_git_diagnostics) ... ok
+test_diff_includes_committed_staged_untracked_and_preserves_index (test_worktree.TreeTests.test_diff_includes_committed_staged_untracked_and_preserves_index) ... ok
+test_patch_over_limit_rejects_partial_result (test_worktree.TreeTests.test_patch_over_limit_rejects_partial_result) ... ok
+test_patch_uses_pretest_files_and_no_lossy_decoding (test_worktree.TreeTests.test_patch_uses_pretest_files_and_no_lossy_decoding) ... ok
+test_path_guards_and_foreign_worktree (test_worktree.TreeTests.test_path_guards_and_foreign_worktree) ... ok
+test_preview_and_3way_apply_handles_merge_conflict_rollback_and_security (test_worktree.TreeTests.test_preview_and_3way_apply_handles_merge_conflict_rollback_and_security) ... ok
+test_timeout_and_output_cap (test_worktree.TreeTests.test_timeout_and_output_cap) ... ok
+
+----------------------------------------------------------------------
+Ran 122 tests in 38.974s
+
+OK
+```
+</details>

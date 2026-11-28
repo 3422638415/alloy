@@ -325,13 +325,12 @@ class Pipeline:
             if not isinstance(result, dict) or set(result) != {"patch"} or not isinstance(result["patch"], str):
                 raise ValueError("模型补丁格式错误")
             if result["patch"]:
-                if re.search(r"^(?:new (?:file )?mode|old mode|index [^ ]+) (?:120000|160000)$",
-                             result["patch"], re.MULTILINE):
-                    raise Halt("failed", "自动补丁不能创建符号链接或嵌套仓库")
-                data = result["patch"].encode()
                 try:
-                    touched = _inspect_patch(data)
+                    data = result["patch"].encode("utf-8")
+                    touched = _inspect_patch(data, text_only=True)
                     _ensure_no_symlink_ancestors(path, touched)
+                except UnicodeError:
+                    raise Halt("failed", "自动节点仅接受 UTF-8 文本补丁") from None
                 except ValueError as exc:
                     raise Halt("failed", str(exc)) from None
                 git(path, "apply", "--check", "--whitespace=nowarn", "-", input_data=data)

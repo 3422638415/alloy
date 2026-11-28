@@ -4,10 +4,10 @@ import fcntl
 import json
 import re
 import sqlite3
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
-from .models import ArenaRun, CandidateSlot, FACT_CATEGORIES, LedgerEntry, ProjectFact, SlicePack, new_id, now
+from .models import ArenaRun, CandidateSlot, FACT_CATEGORIES, MAX_EMBED_DIM, LedgerEntry, ProjectFact, SlicePack, new_id, now
 
 DATA_DIR = Path(__file__).resolve().parents[1] / "data"
 
@@ -86,8 +86,13 @@ CANDIDATE_COLUMNS = {
 
 
 class Storage:
-    def __init__(self, path=DATA_DIR / "alloy.db"):
+    def __init__(self, path=DATA_DIR / "alloy.db", *, readonly=False):
         self.path = Path(path).resolve()
+        if readonly:
+            self.conn = sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True, isolation_level=None, timeout=5)
+            self.conn.row_factory = sqlite3.Row
+            self.conn.execute("PRAGMA query_only=ON")
+            return
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.conn = sqlite3.connect(self.path, isolation_level=None, timeout=5)
         self.conn.row_factory = sqlite3.Row
@@ -357,8 +362,9 @@ class Storage:
             placeholders = ",".join("?" for _ in batch)
             rows = self.conn.execute(
                 f"SELECT content_hash, dim, vector_blob FROM embedding_cache "
-                f"WHERE model_name=? AND content_hash IN ({placeholders})",
-                (model_name, *batch),
+                f"WHERE model_name=? AND dim BETWEEN 1 AND ? AND length(vector_blob)=dim*4 "
+                f"AND content_hash IN ({placeholders})",
+                (model_name, MAX_EMBED_DIM, *batch),
             ).fetchall()
             for row in rows:
                 found[row["content_hash"]] = (int(row["dim"]), bytes(row["vector_blob"]))
@@ -368,17 +374,30 @@ class Storage:
         """批量写入或更新向量缓存记录 (content_hash, model_name, dim, vector_blob, updated_at)。"""
         if not records:
             return 0
-        self.conn.executemany(
-            """
-            INSERT INTO embedding_cache (content_hash, model_name, dim, vector_blob, updated_at)
-            VALUES (?, ?, ?, ?, ?)
-            ON CONFLICT(content_hash, model_name) DO UPDATE SET
-                dim=excluded.dim,
-                vector_blob=excluded.vector_blob,
-                updated_at=excluded.updated_at
-            """,
-            records,
-        )
+        dims = {}
+        for _, model, dim, blob, _ in records:
+            if not 1 <= dim <= MAX_EMBED_DIM or len(blob) != dim * 4 or dims.setdefault(model, dim) != dim:
+                raise ValueError("嵌入向量维度无效或不一致")
+        # 维度检查与整批写入共享一个写事务，两个首写者也不能选定不同维度。
+        with nullcontext() if self.conn.in_transaction else self.transaction():
+            for model, dim in dims.items():
+                existing = self.conn.execute(
+                    "SELECT dim FROM embedding_cache WHERE model_name=? AND dim BETWEEN 1 AND ? "
+                    "AND length(vector_blob)=dim*4 ORDER BY updated_at DESC LIMIT 1",
+                    (model, MAX_EMBED_DIM)).fetchone()
+                if existing and existing[0] != dim:
+                    raise ValueError("模型缓存维度已改变，请使用带版本的模型名")
+            self.conn.executemany(
+                """
+                INSERT INTO embedding_cache (content_hash, model_name, dim, vector_blob, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(content_hash, model_name) DO UPDATE SET
+                    dim=excluded.dim,
+                    vector_blob=excluded.vector_blob,
+                    updated_at=excluded.updated_at
+                """,
+                records,
+            )
         return len(records)
 
     def embedding_cache_stats(self, model_name: str | None = None) -> dict:

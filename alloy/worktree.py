@@ -38,17 +38,19 @@ def safe_child_path(base: Path, *parts: str, label: str = "受控目录") -> Pat
     return resolved
 
 
-def _decode_git_path(raw: str) -> str:
+def _decode_git_path(raw: str, *, strict=False, strip_prefix=True) -> str:
     """解析 Git diff 头中的路径（正确解码 UTF-8 八进制转义与引号包裹）。"""
     path = raw.strip()
     if len(path) >= 2 and path[0] == '"' and path[-1] == '"':
         inner = path[1:-1]
         try:
             decoded_bytes, _ = codecs.escape_decode(inner.encode("utf-8"))
-            path = decoded_bytes.decode("utf-8", errors="replace")
-        except Exception:
+            path = decoded_bytes.decode("utf-8", errors="strict" if strict else "replace")
+        except ValueError:
+            if strict:
+                raise ValueError("自动补丁路径编码无效") from None
             path = inner
-    if path.startswith(("a/", "b/")):
+    if strip_prefix and path.startswith(("a/", "b/")):
         path = path[2:]
     return path
 
@@ -59,8 +61,7 @@ def _validate_patch_relpath(rel: str) -> str:
     if "\0" in rel or rel.startswith("/") or rel.startswith("\\") or "\\" in rel:
         raise ValueError(f"补丁包含越界或非法路径：{rel}")
     parts = Path(rel).parts
-    if (not parts or any(p in ("..", "") for p in parts)
-            or ".git" in parts or parts[0] == ".alloy_worktrees"):
+    if not parts or any(p.casefold() in ("..", "", ".git", ".alloy_worktrees") for p in parts):
         raise ValueError(f"补丁包含越界或受保护路径：{rel}")
     return Path(*parts).as_posix()
 
@@ -76,7 +77,7 @@ def _ensure_no_symlink_ancestors(root: Path, files: list[str]) -> None:
                 raise ValueError(f"补丁目标路径包含符号链接：{rel}")
 
 
-def _inspect_patch(patch_bytes: bytes) -> list[str]:
+def _inspect_patch(patch_bytes: bytes, *, text_only=False) -> list[str]:
     """静态检查补丁安全性并提取影响文件列表。"""
     if not isinstance(patch_bytes, (bytes, bytearray)):
         raise ValueError("补丁内容必须是字节串")
@@ -86,7 +87,13 @@ def _inspect_patch(patch_bytes: bytes) -> list[str]:
     files: list[str] = []
     seen: set[str] = set()
     for line_bytes in raw.splitlines():
-        line = line_bytes.decode("utf-8", errors="replace")
+        line = line_bytes.decode("utf-8", errors="strict" if text_only else "replace")
+        if text_only:
+            if "\0" in line or line.startswith(("GIT binary patch", "Binary files ")):
+                raise ValueError("自动节点仅接受 UTF-8 文本补丁")
+            mode = re.fullmatch(r"(?:old mode|new mode|new file mode|deleted file mode|index \S+)\s+(\S+)", line)
+            if mode and mode[1] not in ("100644", "100755"):
+                raise ValueError("自动补丁仅支持普通文件模式")
         if re.match(r"^(?:new (?:file )?mode|old mode|index [^ ]+)\s+(?:120000|160000)\b", line):
             raise ValueError("补丁包含符号链接或子模块改动，已拦截")
         candidate_paths: list[str] = []
@@ -95,18 +102,29 @@ def _inspect_patch(patch_bytes: bytes) -> list[str]:
             # 优先匹配标准 "a/... b/..." 或带引号路径
             match = re.match(r'^(".*?"|\S+)\s+(".*?"|\S+)$', rest)
             if match:
-                candidate_paths.extend([_decode_git_path(match.group(1)), _decode_git_path(match.group(2))])
+                candidate_paths.extend(_decode_git_path(item, strict=text_only) for item in match.groups())
+            elif rest.startswith("a/") and rest.count(" b/") == 1:
+                # Git 默认不为含普通空格的文件名加引号。
+                left, right = rest.split(" b/")
+                candidate_paths.extend((left[2:], right))
+            elif text_only:
+                raise ValueError("自动补丁的 Git 路径头不明确")
         elif line.startswith("--- ") or line.startswith("+++ "):
             target = line[4:].split("\t", 1)[0].strip()
             if target != "/dev/null":
-                candidate_paths.append(_decode_git_path(target))
+                candidate_paths.append(_decode_git_path(target, strict=text_only))
         elif line.startswith(("rename from ", "rename to ", "copy from ", "copy to ")):
-            candidate_paths.append(_decode_git_path(line.split(" ", 2)[2]))
+            candidate_paths.append(_decode_git_path(line.split(" ", 2)[2], strict=text_only, strip_prefix=False))
         for item in candidate_paths:
             clean = _validate_patch_relpath(item)
+            if text_only and (len(Path(clean).parts) > 64 or len(clean.encode()) > 4096
+                              or any(ord(ch) < 32 or ord(ch) == 127 for ch in clean)):
+                raise ValueError("自动补丁路径超出长度、深度或字符范围")
             if clean and clean not in seen:
                 seen.add(clean)
                 files.append(clean)
+    if text_only and not files:
+        raise ValueError("自动补丁缺少明确的目标路径")
     return files
 
 
@@ -142,7 +160,8 @@ def _copy_index(root: Path, tmp_dir: Path) -> tuple[Path, Path]:
     index = Path(os.fsdecode(git(root, "rev-parse", "--path-format=absolute", "--git-path", "index")).strip())
     copy_path = tmp_dir / "index"
     if index.exists():
-        shutil.copyfile(index, copy_path)
+        # 保留原索引 mtime，确保 macOS Git (NO_NSEC=1) 的 racy-git 同秒等长修改检测不失效。
+        shutil.copy2(index, copy_path)
     return index, copy_path
 
 
@@ -182,7 +201,7 @@ def preview_apply_patch(repo_path: str | Path, patch_bytes: bytes) -> dict:
     with tempfile.TemporaryDirectory(dir=index.parent) as tmp:
         copy_path = Path(tmp) / "index"
         if index.exists():
-            shutil.copyfile(index, copy_path)
+            shutil.copy2(index, copy_path)
         output = run(
             ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
              "-c", "color.ui=false", "apply", "--check", "--3way"],
@@ -234,7 +253,8 @@ def _tracked_head_files(root: Path, files: list[str]) -> set[str]:
 
 
 def _rollback_applied_patch(root: Path, index_path: Path, saved_index: bytes | None,
-                            files: list[str], tracked: set[str], existed: set[str]) -> None:
+                            files: list[str], tracked: set[str], existed: set[str],
+                            saved_ns: tuple[int, int] | None = None) -> None:
     """三方应用异常或冲突时精准回滚工作区与索引，不使用破坏性 git reset --hard。"""
     if saved_index is not None:
         with tempfile.NamedTemporaryFile(dir=index_path.parent, delete=False) as stream:
@@ -242,6 +262,8 @@ def _rollback_applied_patch(root: Path, index_path: Path, saved_index: bytes | N
             try:
                 stream.write(saved_index)
                 stream.flush()
+                if saved_ns is not None:
+                    os.utime(tmp, ns=saved_ns)
                 os.replace(tmp, index_path)
             finally:
                 tmp.unlink(missing_ok=True)
@@ -279,7 +301,9 @@ def apply_patch_3way(repo_path: str | Path, patch_bytes: bytes) -> dict:
     tracked = _tracked_head_files(root, files)
     existed = {rel for rel in files if (root / rel).exists() or (root / rel).is_symlink()}
     index_path = Path(os.fsdecode(git(root, "rev-parse", "--path-format=absolute", "--git-path", "index")).strip())
-    saved_index = index_path.read_bytes() if index_path.exists() else None
+    saved_stat = index_path.stat() if index_path.exists() else None
+    saved_ns = (saved_stat.st_atime_ns, saved_stat.st_mtime_ns) if saved_stat is not None else None
+    saved_index = index_path.read_bytes() if saved_stat is not None else None
     try:
         output = run(
             ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
@@ -290,13 +314,13 @@ def apply_patch_3way(repo_path: str | Path, patch_bytes: bytes) -> dict:
         diag = (output.stderr or output.data).decode("utf-8", errors="replace").strip()
         unmerged = git(root, "ls-files", "-u")
         if output.timed_out or output.code != 0 or _CONFLICT_RE.search(diag) or unmerged:
-            _rollback_applied_patch(root, index_path, saved_index, files, tracked, existed)
+            _rollback_applied_patch(root, index_path, saved_index, files, tracked, existed, saved_ns)
             detail = "补丁应用超时" if output.timed_out else (diag or "三方合并产生冲突")
             raise ValueError(f"三方应用补丁失败，已自动回滚工作区：{detail}")
     except ValueError:
         raise
     except Exception:
-        _rollback_applied_patch(root, index_path, saved_index, files, tracked, existed)
+        _rollback_applied_patch(root, index_path, saved_index, files, tracked, existed, saved_ns)
         raise ValueError("三方应用补丁时发生异常，已自动回滚工作区") from None
     return {
         "repo_path": str(root),
@@ -441,7 +465,7 @@ class Worktrees:
         with tempfile.TemporaryDirectory(dir=index.parent) as tmp:
             copy = Path(tmp) / "index"
             if index.exists():
-                shutil.copyfile(index, copy)
+                shutil.copy2(index, copy)
             env = {"GIT_INDEX_FILE": str(copy)}
             git(path, "add", "-A", "--", ".", git_env=env)
             args = ("diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-color",
