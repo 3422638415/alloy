@@ -13,6 +13,10 @@ from .base import Runner, RunnerResult, RunnerTask
 
 BASE_URL = "http://127.0.0.1:11434"
 MAX_RESPONSE_BYTES = 1024 * 1024
+DEFAULT_EMBED_MODEL = "bge-m3:latest"
+EMBED_BATCH_SIZE = 16
+EMBED_MAX_TEXT_CHARS = 2000
+EMBED_MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 
 
 class _Connection(HTTPConnection):
@@ -38,8 +42,8 @@ class _ProtocolError(ValueError):
     pass
 
 
-def _decode(raw: bytes) -> dict:
-    if len(raw) > MAX_RESPONSE_BYTES:
+def _decode(raw: bytes, *, max_bytes: int = MAX_RESPONSE_BYTES) -> dict:
+    if len(raw) > max_bytes:
         raise _ProtocolError("Ollama 响应超过大小上限")
     try:
         payload = json.loads(raw)
@@ -50,6 +54,18 @@ def _decode(raw: bytes) -> dict:
     if "error" in payload:
         raise _ProtocolError("Ollama 返回错误，请检查模型或服务状态")
     return payload
+
+
+def _validate_vector(vec) -> list[float] | None:
+    """校验单条嵌入向量为非空有限数值列表。"""
+    if not isinstance(vec, list) or not vec:
+        return None
+    cleaned: list[float] = []
+    for item in vec:
+        if type(item) not in (int, float) or not math.isfinite(item):
+            return None
+        cleaned.append(float(item))
+    return cleaned
 
 
 def _error_detail(exc: Exception) -> tuple[int, str]:
@@ -76,6 +92,7 @@ class OllamaHttpRunner(Runner):
             raise ValueError("Ollama 超时或输出上限无效")
         self.timeout = timeout
         self.output_limit = output_limit
+        self.last_embed_error: str | None = None
         self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect(), _LocalHTTP())
 
     def probe(self) -> dict:
@@ -198,3 +215,107 @@ class OllamaHttpRunner(Runner):
             output_tokens=_metric(payload, "eval_count"), duration_ms=duration_ms,
             exit_code=0, stdout=data.decode("utf-8"), truncated=truncated,
         )
+
+    def _embed_legacy_single(self, text: str, model: str, deadline: float) -> list[float]:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError
+        body = json.dumps({"model": model, "prompt": text}).encode("utf-8")
+        req = urllib.request.Request(
+            f"{BASE_URL}/api/embeddings", data=body, method="POST",
+            headers={"Content-Type": "application/json"},
+        )
+        with self.opener.open(req, timeout=remaining) as response:
+            payload = _decode(response.read(EMBED_MAX_RESPONSE_BYTES + 1), max_bytes=EMBED_MAX_RESPONSE_BYTES)
+        vec = _validate_vector(payload.get("embedding"))
+        if vec is None:
+            raise _ProtocolError("Ollama /api/embeddings 返回向量格式无效")
+        return vec
+
+    def embed(
+        self,
+        texts: list[str],
+        model: str = DEFAULT_EMBED_MODEL,
+        *,
+        timeout: float = 15.0,
+    ) -> list[list[float]] | None:
+        """向本机 Ollama 请求文本嵌入；仅访问回环地址，失败时绝不抛出未捕获异常并返回 None。"""
+        self.last_embed_error = None
+        if not isinstance(texts, list):
+            self.last_embed_error = "嵌入输入必须是文本列表"
+            return None
+        if not texts:
+            return []
+        if not isinstance(model, str) or not model.strip() or any(ord(ch) < 32 or ord(ch) == 127 for ch in model):
+            self.last_embed_error = "嵌入模型名称无效"
+            return None
+        if not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
+            self.last_embed_error = "嵌入请求超时配置无效"
+            return None
+
+        clean_model = model.strip()
+        sanitized_inputs = [
+            (item if isinstance(item, str) else str(item))[:EMBED_MAX_TEXT_CHARS]
+            for item in texts
+        ]
+        deadline = time.monotonic() + float(timeout)
+        results: list[list[float]] = []
+        expected_dim: int | None = None
+        use_legacy = False
+
+        try:
+            for offset in range(0, len(sanitized_inputs), EMBED_BATCH_SIZE):
+                batch = sanitized_inputs[offset : offset + EMBED_BATCH_SIZE]
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError
+
+                batch_vectors: list[list[float]] = []
+                if not use_legacy:
+                    body = json.dumps({"model": clean_model, "input": batch}).encode("utf-8")
+                    req = urllib.request.Request(
+                        f"{BASE_URL}/api/embed", data=body, method="POST",
+                        headers={"Content-Type": "application/json"},
+                    )
+                    try:
+                        with self.opener.open(req, timeout=remaining) as response:
+                            payload = _decode(
+                                response.read(EMBED_MAX_RESPONSE_BYTES + 1),
+                                max_bytes=EMBED_MAX_RESPONSE_BYTES,
+                            )
+                        raw_vecs = payload.get("embeddings")
+                        if not isinstance(raw_vecs, list) or len(raw_vecs) != len(batch):
+                            raise _ProtocolError("Ollama /api/embed 返回向量数量不匹配")
+                        for raw_vec in raw_vecs:
+                            vec = _validate_vector(raw_vec)
+                            if vec is None:
+                                raise _ProtocolError("Ollama /api/embed 返回向量格式无效")
+                            batch_vectors.append(vec)
+                    except HTTPError as exc:
+                        code = exc.code
+                        exc.close()
+                        if code == 404:
+                            # 兼容旧版 Ollama 或回退验证单条接口
+                            use_legacy = True
+                        else:
+                            raise HTTPError(exc.url, code, exc.msg, exc.hdrs, None) from None
+
+                if use_legacy:
+                    for item in batch:
+                        batch_vectors.append(self._embed_legacy_single(item, clean_model, deadline))
+
+                for vec in batch_vectors:
+                    if expected_dim is None:
+                        expected_dim = len(vec)
+                    elif len(vec) != expected_dim:
+                        raise _ProtocolError("Ollama 返回向量维度不一致")
+                    results.append(vec)
+        except (OSError, HTTPException, _ProtocolError, ValueError, TimeoutError) as exc:
+            _, detail = _error_detail(exc)
+            self.last_embed_error = detail
+            return None
+        except Exception:
+            self.last_embed_error = "本机 Ollama 嵌入调用发生未知异常，已降级"
+            return None
+
+        return results

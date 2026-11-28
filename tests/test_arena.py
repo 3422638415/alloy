@@ -31,7 +31,7 @@ class ArenaTests(RepositoryTest):
             self.assertEqual(
                 {r[0] for r in conn.execute("select name from sqlite_master where type='table'")},
                 {"slices", "arena_runs", "arena_candidates", "ledger_entries",
-                 "pipeline_runs", "pipeline_steps", "project_facts"},
+                 "pipeline_runs", "pipeline_steps", "project_facts", "embedding_cache"},
             )
 
     def test_blind_collect_retry_decide_patch_cleanup_and_ledger(self):

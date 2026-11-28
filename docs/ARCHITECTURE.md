@@ -349,3 +349,41 @@ python3 alloy_cli.py arena apply "$run_id" --confirm
 | `GET /api/memory?repo=...` / `POST /api/memory` | 按分类查询活跃记忆与 Markdown 导出，或手动写入经脱敏与防注入校验的事实。 |
 | `POST /api/memory/extract` | 从 `commit`、`from_run`（已揭晓胜者）或 `from_pipeline`（已完成流水线）一键提炼去重入库。 |
 | `DELETE /api/memory/{fact_id}` | 停用或移除指定过期记忆条目。 |
+
+## 8. v0.3 第一阶段契约：本机 `bge-m3` 语义混合检索与基础路由统计
+
+### 8.1 本机 Ollama 嵌入客户端（`alloy/runners/ollama_http.py`）
+
+- `OllamaHttpRunner.embed(texts: list[str], model: str = "bge-m3:latest", *, timeout: float = 15.0) -> list[list[float]] | None`
+- **回环与安全约束**：仅访问 `http://127.0.0.1:11434/api/embed`，禁用代理与重定向；遇到 HTTP `404` 自动兼容回退 `/api/embeddings` 逐条获取。单批上限 `EMBED_BATCH_SIZE = 16`，单条输入截断至 `EMBED_MAX_TEXT_CHARS = 2000`（适配无风扇 16GB Apple Silicon）。
+- **无损降级**：离线、超时、模型未安装、响应异常或维度不一致时绝不抛出未捕获异常，将可读中文诊断写入 `runner.last_embed_error` 并返回 `None`。
+
+### 8.2 SQLite 增量向量缓存与 RRF 混合检索核（`alloy/storage.py` + `alloy/embeddings.py`）
+
+SQLite 在初始化文件锁与显式事务内平滑迁移新增第 8 张表 `embedding_cache`（v0.1 四表旧库可无损升级至八表并保留历史数据与外键）：
+
+- **表结构**：`embedding_cache(content_hash TEXT, model_name TEXT, dim INTEGER, vector_blob BLOB, updated_at TEXT, PRIMARY KEY(content_hash, model_name))`
+- **编码与计算**：纯 Python 标准库（零 `numpy`）。文本经 `sanitize_for_embedding()` 脱敏密钥、环境变量值与 `~/.gemini/USER_CONTEXT.md` 等隐私路径后计算 SHA-256；向量 L2 归一化后以小端 `array('f')` 写入 `vector_blob`，余弦相似度以 `sum(map(operator.mul, a, b))` 毫秒级点积求解。全命中缓存时零 HTTP 请求。
+- **RRF 混合排序器（`hybrid_rank`）**：融合词法排名与语义余弦排名（默认常数 $k = 60$，语义阈值 $0.25$），每条命中项返回 `{id, match_mode, lexical_score, semantic_score, rrf_score}`，并附带汇总 `meta()`：`{match_mode, model, cache_hits, cache_misses, fallback_reason}`（`match_mode` 取值 `hybrid` / `lexical_fallback` / `lexical`）。
+
+### 8.3 跨会话记忆与跨文件语义切片扩展（`alloy/memory.py` + `alloy/slicer.py`）
+
+| Python 方法 / 数据字段 | 契约说明（供 Carbon HTTP 层直接映射） |
+| --- | --- |
+| `MemoryStore(db).list(repo_path, *, category=None, include_inactive=False, query=None, use_semantic=False, limit=50)` | 传入 `query` 时按词法或 RRF 混合检索返回匹配事实列表，每条附带 `match_mode, lexical_score, semantic_score, rrf_score`。 |
+| `MemoryStore(db).search(repo_path, query, *, category=None, limit=8, use_semantic=False)` | 返回 `{repo_path, query, count, facts, retrieval_meta}`。 |
+| `SliceRequest(..., semantic_assist=False, query_hint="")` 与 `build_slice(request, *, include_memory=None, semantic_assist=None, query_hint=None, storage=None, ...)` | 开启 `semantic_assist=True` 时对同仓非直接依赖的函数/类签名做增量向量缓存与 RRF 检索，最多补充 5 条 `Section(kind="semantic", source="<path>:<scope>", ...)`（严格受同一 `max_chars`/`token_budget` 截断）；若同时开启 `include_memory=True`，项目记忆召回同步启用混合检索。 |
+| `SlicePack.retrieval_meta` | 字典字段：`{mode, model, cache_hits, cache_misses, semantic_added, memory_hits, memory_mode, fallback_reason}`。 |
+
+### 8.4 基础路由统计汇总与一键启动（`alloy/storage.py` + `alloy_cli.py` + `start.command`）
+
+- `Storage.route_stats(task_category: str | None = None) -> list[dict]`：仅统计已揭晓轮次（`arena_runs.revealed = 1`），按 `(task_category, runner_type, model_name)` 聚合返回：
+  `{task_category, runner_type, model_name, sample_count, first_pass_rate, win_rate, avg_duration_ms, avg_tokens, confidence_tier}`
+- `confidence_tier` 规则：`sample_count < 3` → `insufficient`；`3 <= sample_count <= 9` → `preliminary`；`sample_count >= 10` → `reliable`。
+- 新增 CLI 与一键启动：
+  ```sh
+  python3 alloy_cli.py slice --repo . --target alloy/slicer.py:build_slice --semantic --query-hint "跨会话记忆与向量缓存"
+  python3 alloy_cli.py memory list --repo . --query "鉴权" --semantic
+  python3 alloy_cli.py ledger stats [--category 修复]
+  ./start.command   # 仅监听 127.0.0.1:8788，自动探测端口并在浏览器打开控制台
+  ```

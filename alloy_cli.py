@@ -52,6 +52,8 @@ def arguments():
     slicing.add_argument("--error-stack", default="", help="可选报错堆栈文本")
     slicing.add_argument("--markdown", type=Path, help="另存 Markdown 文件")
     slicing.add_argument("--with-memory", action="store_true", help="按路径与符号关键词附入最多 8 条活跃项目记忆")
+    slicing.add_argument("--semantic", action="store_true", help="启用本机 bge-m3 混合语义检索补充跨文件签名")
+    slicing.add_argument("--query-hint", default="", help="可选自然语言语义查询提示")
     arena = groups.add_parser("arena", help="管理盲评轮次").add_subparsers(dest="action", required=True)
     create = arena.add_parser("create", help="创建双候选交接任务")
     add_targets(create)
@@ -93,13 +95,17 @@ def arguments():
     mem_list.add_argument("--repo", default=".", help="目标 Git 仓库根目录")
     mem_list.add_argument("--category", choices=FACT_CATEGORIES, help="按记忆分类过滤")
     mem_list.add_argument("--all", dest="include_inactive", action="store_true", help="包含已停用记录")
+    mem_list.add_argument("--query", default="", help="按关键词或语义查询相关项目记忆")
+    mem_list.add_argument("--semantic", action="store_true", help="与 --query 搭配启用本机 bge-m3 RRF 混合检索")
     mem_export = memory.add_parser("export", help="导出精简 Markdown 项目记忆")
     mem_export.add_argument("--repo", default=".", help="目标 Git 仓库根目录")
     mem_export.add_argument("--output", type=Path, help="可选另存 Markdown 文件")
     mem_prune = memory.add_parser("prune", help="停用指定项目记忆")
     mem_prune.add_argument("fact_id", help="记忆标识")
-    groups.add_parser("ledger", help="查询效能账本").add_subparsers(
-        dest="action", required=True).add_parser("summary", help="按模型与任务类别汇总")
+    ledger = groups.add_parser("ledger", help="查询效能账本").add_subparsers(dest="action", required=True)
+    ledger.add_parser("summary", help="按模型与任务类别汇总")
+    ledger_stats = ledger.add_parser("stats", help="按类别与模型输出路由置信统计")
+    ledger_stats.add_argument("--category", help="可选按任务类别过滤")
     runs = groups.add_parser("run", help="运行有预算的条件流水线").add_subparsers(dest="action", required=True)
     launch = runs.add_parser("create", help="创建并异步启动流水线")
     launch.add_argument("--repo", default=".", help="目标仓库")
@@ -147,8 +153,13 @@ def dispatch(args, db):
             return pipeline.cancel(args.run_id)
         return pipeline.cleanup(args.run_id)
     if args.command == "slice":
-        query = SliceRequest(str(Path(args.repo).resolve()), args.target, args.error_stack,
-                             args.max_chars, args.token_budget, include_memory=args.with_memory)
+        query = SliceRequest(
+            str(Path(args.repo).resolve()), args.target, args.error_stack,
+            args.max_chars, args.token_budget,
+            include_memory=args.with_memory,
+            semantic_assist=args.semantic,
+            query_hint=args.query_hint,
+        )
         pack = build_slice(query, storage=db)
         if args.markdown:
             args.markdown.write_text(pack.to_markdown(), encoding="utf-8")
@@ -166,7 +177,13 @@ def dispatch(args, db):
                 ollama_model=args.ollama_model,
             )
         if args.action == "list":
-            return store.list(args.repo, category=args.category, include_inactive=args.include_inactive)
+            return store.list(
+                args.repo,
+                category=args.category,
+                include_inactive=args.include_inactive,
+                query=args.query or None,
+                use_semantic=args.semantic,
+            )
         if args.action == "export":
             result = store.export(args.repo)
             if args.output:
@@ -174,6 +191,8 @@ def dispatch(args, db):
             return result
         return store.prune(args.fact_id)
     if args.command == "ledger":
+        if args.action == "stats":
+            return db.route_stats(task_category=args.category)
         return db.ledger_summary()
     arena = Arena(db)
     if args.action == "status":

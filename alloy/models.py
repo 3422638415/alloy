@@ -31,11 +31,13 @@ class SliceRequest(JsonModel):
     max_chars: int = 32000
     token_budget: int = 8000
     include_memory: bool = False
+    semantic_assist: bool = False
+    query_hint: str = ""
 
 
 @dataclass
 class Section(JsonModel):
-    kind: Literal["memory", "target", "stack", "dependency", "caller", "test", "history"]
+    kind: Literal["memory", "target", "stack", "dependency", "caller", "semantic", "test", "history"]
     source: str
     text: str
     start_line: int | None = None
@@ -43,7 +45,7 @@ class Section(JsonModel):
 
     def header(self) -> str:
         labels = {"memory": "记忆", "target": "目标", "stack": "堆栈", "dependency": "依赖",
-                  "caller": "调用点", "test": "测试", "history": "提交"}
+                  "caller": "调用点", "semantic": "语义关联", "test": "测试", "history": "提交"}
         return f"## {labels[self.kind]} {self.source}\n\n"
 
 
@@ -60,6 +62,7 @@ class SlicePack(JsonModel):
     warnings: list[str]
     id: str = field(default_factory=new_id)
     created_at: str = field(default_factory=now)
+    retrieval_meta: dict = field(default_factory=dict)
 
     def to_markdown(self) -> str:
         return "\n\n".join(s.header() + s.text for s in self.sections)

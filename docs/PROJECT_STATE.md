@@ -3,8 +3,9 @@
 更新时间：2026-11-28
 
 ## 1. 当前版本与 Git 状态
-- 当前版本：**`v0.2.0` 正式封版（全链路闭环已合龙至 `main`）**
-- 主干分支：`main`（`v0.1.0` → `feat/v0.2-dag-engine` → `feat/v0.2-memory-slicer` → `feat/v0.2-studio`，标记 `v0.2.0`）
+- 当前版本：**`v0.2.0` 已封版；`v0.3` 第一阶段后端与检索核开发完成**
+- 主干分支：`main`（`c97db33` / `v0.2.0`）
+- 当前功能分支：`feat/v0.3-semantic-hybrid`（本机 `bge-m3:latest` 混合语义检索、SQLite 增量向量缓存、基础路由统计与 macOS 一键启动）
 - 项目路径：`/Users/dream/Projects/alloy`
 
 ## 2. 已完成里程碑（v0.1.0 → v0.2.0 全闭环）
@@ -31,6 +32,14 @@
 - [x] 第二阶段：跨会话项目记忆压缩器、多语言轻量切片、胜者补丁安全预检与三方应用（`feat/v0.2-memory-slicer`）
 - [x] 第三阶段：v0.2 本地 HTTP API 扩展、五大视图高质感 Web 控制台、跨模型安全终审与 `v0.2.0` 封版（`feat/v0.2-studio` → `main`）
 
-## 4. 下一阶段展望（v0.3 候选方向）
-- 基于 `ledger_entries` 历史胜率与任务特征的自适应多模型智能路由推荐；
-- 可选结合本机 `bge-m3:latest` 向量嵌入提升跨模块调用链与项目记忆的混合检索召回率。
+## 4. v0.3 开发进度
+### 第一阶段交付（feat/v0.3-semantic-hybrid，基于 `v0.2.0` / `c97db33`）
+- **本机 Ollama 嵌入客户端（`alloy/runners/ollama_http.py`）**：新增 `embed()`，仅访问 `127.0.0.1:11434/api/embed`（404 兼容回退 `/api/embeddings`），单批 ≤ 16、单条截断 2000 字符，离线/超时/异常绝不抛未捕获异常并记录可读降级原因。
+- **SQLite 增量向量缓存与 RRF 混合检索核（`alloy/embeddings.py`、`alloy/storage.py`）**：事务性平滑迁移新增第 8 张表 `embedding_cache`（支持 v0.1 四表无损升八表），纯标准库 L2 归一化 + `array('f')` BLOB 存储 + 点积余弦相似度 + RRF 混合排序器，嵌入前强制脱敏密钥与隐私路径。
+- **语义增强记忆与跨文件切片（`alloy/memory.py`、`alloy/slicer.py`、`alloy/models.py`）**：支持 `use_semantic` RRF 记忆召回、`SliceRequest.semantic_assist` / `query_hint` 最多补充 5 条跨文件语义符号签名（严格受同一 Token 预算控制）与 `SlicePack.retrieval_meta`。
+- **基础路由统计与一键启动（`alloy/storage.py`、`alloy_cli.py`、`start.command`）**：新增 `Storage.route_stats(task_category)`（输出 `insufficient` / `preliminary` / `reliable` 三档置信度）、CLI `slice --semantic --query-hint`、`memory list --query --semantic`、`ledger stats` 及 macOS 一键启动脚本 `start.command`。
+- 全量 **101 项自动化测试**（94 项既有 + 7 项新增）100% 通过；详见[架构契约第 8 节](ARCHITECTURE.md#8-v03-第一阶段契约本机-bge-m3-语义混合检索与基础路由统计)与[会话日志](SESSION_LOG.md)。
+
+### 后续阶段规划（v0.3）
+- Astra 接入基于 `route_stats` 的自适应多臂老虎机模型路由推荐；
+- Carbon 映射 v0.3 HTTP API 与 Web 控制台语义检索 / 路由统计视图。

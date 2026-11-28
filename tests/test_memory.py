@@ -55,7 +55,7 @@ class MemoryTests(RepositoryTest):
             self.assertEqual(
                 tables,
                 {"slices", "arena_runs", "arena_candidates", "ledger_entries",
-                 "pipeline_runs", "pipeline_steps", "project_facts"},
+                 "pipeline_runs", "pipeline_steps", "project_facts", "embedding_cache"},
             )
             store = MemoryStore(db)
             fact = store.save_fact(self.repo, "architecture", "arch:core", "核心表迁移保持无损。", "commit:init")

@@ -6,9 +6,10 @@ import os
 import re
 from pathlib import Path
 
+from .embeddings import hybrid_rank
 from .models import FACT_CATEGORIES, ProjectFact, now
 from .process import git, repo_root
-from .runners.ollama_http import OllamaHttpRunner
+from .runners.ollama_http import DEFAULT_EMBED_MODEL, OllamaHttpRunner
 from .storage import Storage
 
 MAX_DIFF_BYTES = 512 * 1024
@@ -706,10 +707,67 @@ class MemoryStore:
             "warnings": warnings,
         }
 
-    def list(self, repo_path: str | Path, *, category: str | None = None,
-             include_inactive: bool = False) -> list[dict]:
+    def list(
+        self,
+        repo_path: str | Path,
+        *,
+        category: str | None = None,
+        include_inactive: bool = False,
+        query: str | None = None,
+        use_semantic: bool = False,
+        limit: int = 50,
+        embed_model: str = DEFAULT_EMBED_MODEL,
+        runner: OllamaHttpRunner | None = None,
+    ) -> list[dict]:
         root = self._norm_repo(repo_path)
+        if query and query.strip():
+            facts = select_relevant_facts(
+                self.db,
+                root,
+                [],
+                query_text=query.strip(),
+                limit=max(1, limit),
+                category=category,
+                include_inactive=include_inactive,
+                use_semantic=use_semantic,
+                embed_model=embed_model,
+                runner=runner,
+            )
+            return facts
         return self.db.list_facts(str(root), category=category, include_inactive=include_inactive)
+
+    def search(
+        self,
+        repo_path: str | Path,
+        query: str,
+        *,
+        category: str | None = None,
+        limit: int = MAX_SLICE_FACTS,
+        use_semantic: bool = False,
+        embed_model: str = DEFAULT_EMBED_MODEL,
+        runner: OllamaHttpRunner | None = None,
+    ) -> dict:
+        """面向 HTTP/CLI 的结构化记忆检索引擎，返回命中记忆与检索元信息。"""
+        root = self._norm_repo(repo_path)
+        facts, meta = select_relevant_facts(
+            self.db,
+            root,
+            [],
+            query_text=query or "",
+            limit=max(1, limit),
+            category=category,
+            use_semantic=use_semantic,
+            embed_model=embed_model,
+            runner=runner,
+            return_meta=True,
+        )
+        return {
+            "repo_path": str(root),
+            "query": query or "",
+            "count": len(facts),
+            "facts": facts,
+            "retrieval_meta": meta,
+        }
 
     def export(self, repo_path: str | Path, *, max_facts: int = 50) -> dict:
         root = self._norm_repo(repo_path)
@@ -759,13 +817,27 @@ def select_relevant_facts(
     targets: list[str],
     *,
     error_stack: str = "",
+    query_text: str = "",
     limit: int = MAX_SLICE_FACTS,
-) -> list[dict]:
-    """按目标文件路径与符号关键词匹配最多 limit 条活跃 project_facts。"""
+    category: str | None = None,
+    include_inactive: bool = False,
+    use_semantic: bool = False,
+    embed_model: str = DEFAULT_EMBED_MODEL,
+    runner: OllamaHttpRunner | None = None,
+    return_meta: bool = False,
+):
+    """按目标路径、符号、查询文本与可选 bge-m3 RRF 混合检索匹配最多 limit 条项目记忆。"""
     root = repo_root(repo_path)
-    facts = db.list_facts(str(root), include_inactive=False)
+    facts = db.list_facts(str(root), category=category, include_inactive=include_inactive)
+    empty_meta = {
+        "match_mode": "lexical" if not use_semantic else "hybrid",
+        "model": embed_model,
+        "cache_hits": 0,
+        "cache_misses": 0,
+        "fallback_reason": None,
+    }
     if not facts or limit <= 0:
-        return []
+        return ([], empty_meta) if return_meta else []
 
     target_paths: set[str] = set()
     target_stems: set[str] = set()
@@ -795,9 +867,14 @@ def select_relevant_facts(
 
     if error_stack:
         keywords |= _tokenize_keywords(error_stack)
+    if query_text:
+        keywords |= _tokenize_keywords(query_text)
 
-    scored: list[tuple[float, str, dict]] = []
+    fact_by_id: dict[str, dict] = {}
+    candidates: list[dict] = []
     for fact in facts:
+        if has_prompt_injection(fact.get("summary", "")) or has_prompt_injection(fact.get("key", "")):
+            continue
         hay_key = fact["key"].lower()
         hay_sum = fact["summary"].lower()
         hay_all = f"{hay_key} {hay_sum} {fact['source_ref'].lower()}"
@@ -820,10 +897,61 @@ def select_relevant_facts(
 
         if score > 0:
             score += float(fact.get("confidence", 0.5))
-            scored.append((score, fact["updated_at"], fact))
 
-    scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
-    return [item[2] for item in scored[:limit]]
+        fact_by_id[fact["id"]] = fact
+        candidates.append({
+            "id": fact["id"],
+            "text": f"[{fact['category']}] {fact['key']}: {fact['summary']}",
+            "lexical_score": score,
+            "tie_breaker": fact["updated_at"],
+        })
+
+    if not candidates:
+        return ([], empty_meta) if return_meta else []
+
+    query_parts = [p.strip() for p in (query_text, " ".join(targets), error_stack) if p and p.strip()]
+    combined_query = "\n".join(query_parts)
+
+    if use_semantic and combined_query:
+        ranked = hybrid_rank(
+            combined_query,
+            candidates,
+            db=db,
+            use_semantic=True,
+            model=embed_model,
+            runner=runner,
+            top_k=limit,
+            repo_path=root,
+        )
+        matched = []
+        for hit in ranked.hits:
+            enriched = dict(fact_by_id[hit.id])
+            enriched["match_mode"] = hit.match_mode
+            enriched["lexical_score"] = hit.lexical_score
+            enriched["semantic_score"] = hit.semantic_score
+            enriched["rrf_score"] = hit.rrf_score
+            matched.append(enriched)
+        return (matched, ranked.meta()) if return_meta else matched
+
+    ranked = hybrid_rank(
+        combined_query,
+        candidates,
+        db=None,
+        use_semantic=False,
+        model=embed_model,
+        top_k=limit,
+        repo_path=root,
+    )
+    matched = []
+    for hit in ranked.hits:
+        enriched = dict(fact_by_id[hit.id])
+        if query_text:
+            enriched["match_mode"] = hit.match_mode
+            enriched["lexical_score"] = hit.lexical_score
+            enriched["semantic_score"] = hit.semantic_score
+            enriched["rrf_score"] = hit.rrf_score
+        matched.append(enriched)
+    return (matched, ranked.meta()) if return_meta else matched
 
 
 def format_slice_memory(facts: list[dict]) -> str:

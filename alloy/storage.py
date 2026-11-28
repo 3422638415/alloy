@@ -66,6 +66,13 @@ SCHEMA_STATEMENTS = (
 )""",
 """CREATE INDEX IF NOT EXISTS idx_project_facts_repo_active
  ON project_facts(repo_path, active, updated_at DESC)""",
+"""CREATE TABLE IF NOT EXISTS embedding_cache (
+ content_hash TEXT NOT NULL, model_name TEXT NOT NULL,
+ dim INTEGER NOT NULL CHECK(dim > 0), vector_blob BLOB NOT NULL, updated_at TEXT NOT NULL,
+ PRIMARY KEY(content_hash, model_name)
+)""",
+"""CREATE INDEX IF NOT EXISTS idx_embedding_cache_model
+ ON embedding_cache(model_name, updated_at DESC)""",
 )
 SCHEMA = ";\n".join(SCHEMA_STATEMENTS) + ";\n"
 
@@ -288,6 +295,110 @@ class Storage:
           FROM ledger_entries e JOIN arena_runs r ON r.id=e.run_id WHERE r.revealed=1
           GROUP BY e.model_name,e.task_category ORDER BY e.model_name,e.task_category
         """)]
+
+    @staticmethod
+    def _confidence_tier(sample_count: int) -> str:
+        if sample_count < 3:
+            return "insufficient"
+        if sample_count < 10:
+            return "preliminary"
+        return "reliable"
+
+    def route_stats(self, task_category: str | None = None) -> list[dict]:
+        """按 (task_category, runner_type, model_name) 聚合已揭晓账本路由统计与置信等级。"""
+        where = "WHERE r.revealed=1"
+        params: list = []
+        if task_category is not None and str(task_category).strip():
+            where += " AND e.task_category=?"
+            params.append(str(task_category).strip())
+        rows = self.conn.execute(
+            f"""
+            SELECT e.task_category, e.runner_type, e.model_name,
+              count(*) AS sample_count,
+              avg(e.first_pass_ok) AS first_pass_rate,
+              avg(e.verdict='win') AS win_rate,
+              avg(e.duration_ms) AS avg_duration_ms,
+              avg(e.total_tokens) AS avg_tokens
+            FROM ledger_entries e
+            JOIN arena_runs r ON r.id=e.run_id
+            {where}
+            GROUP BY e.task_category, e.runner_type, e.model_name
+            ORDER BY e.task_category ASC, win_rate DESC, first_pass_rate DESC,
+                     sample_count DESC, e.model_name ASC
+            """,
+            tuple(params),
+        ).fetchall()
+        results: list[dict] = []
+        for row in rows:
+            count = int(row["sample_count"])
+            avg_tokens = row["avg_tokens"]
+            results.append({
+                "task_category": row["task_category"],
+                "runner_type": row["runner_type"],
+                "model_name": row["model_name"],
+                "sample_count": count,
+                "first_pass_rate": round(float(row["first_pass_rate"]), 4),
+                "win_rate": round(float(row["win_rate"]), 4),
+                "avg_duration_ms": round(float(row["avg_duration_ms"]), 2),
+                "avg_tokens": round(float(avg_tokens), 2) if avg_tokens is not None else None,
+                "confidence_tier": self._confidence_tier(count),
+            })
+        return results
+
+    def get_embeddings(self, content_hashes: list[str], model_name: str) -> dict[str, tuple[int, bytes]]:
+        """按 (content_hash, model_name) 批量查询向量缓存。"""
+        unique_hashes = list(dict.fromkeys(h for h in content_hashes if h))
+        if not unique_hashes:
+            return {}
+        found: dict[str, tuple[int, bytes]] = {}
+        chunk_size = 500
+        for offset in range(0, len(unique_hashes), chunk_size):
+            batch = unique_hashes[offset : offset + chunk_size]
+            placeholders = ",".join("?" for _ in batch)
+            rows = self.conn.execute(
+                f"SELECT content_hash, dim, vector_blob FROM embedding_cache "
+                f"WHERE model_name=? AND content_hash IN ({placeholders})",
+                (model_name, *batch),
+            ).fetchall()
+            for row in rows:
+                found[row["content_hash"]] = (int(row["dim"]), bytes(row["vector_blob"]))
+        return found
+
+    def put_embeddings(self, records: list[tuple[str, str, int, bytes, str]]) -> int:
+        """批量写入或更新向量缓存记录 (content_hash, model_name, dim, vector_blob, updated_at)。"""
+        if not records:
+            return 0
+        self.conn.executemany(
+            """
+            INSERT INTO embedding_cache (content_hash, model_name, dim, vector_blob, updated_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(content_hash, model_name) DO UPDATE SET
+                dim=excluded.dim,
+                vector_blob=excluded.vector_blob,
+                updated_at=excluded.updated_at
+            """,
+            records,
+        )
+        return len(records)
+
+    def embedding_cache_stats(self, model_name: str | None = None) -> dict:
+        if model_name:
+            row = self.conn.execute(
+                "SELECT count(*) AS total, coalesce(sum(length(vector_blob)), 0) AS total_bytes "
+                "FROM embedding_cache WHERE model_name=?",
+                (model_name,),
+            ).fetchone()
+            return {"model_name": model_name, "entries": int(row["total"]), "total_bytes": int(row["total_bytes"])}
+        rows = self.conn.execute(
+            "SELECT model_name, count(*) AS entries, coalesce(sum(length(vector_blob)), 0) AS total_bytes "
+            "FROM embedding_cache GROUP BY model_name ORDER BY model_name"
+        ).fetchall()
+        models = [dict(r) for r in rows]
+        return {
+            "entries": sum(m["entries"] for m in models),
+            "total_bytes": sum(m["total_bytes"] for m in models),
+            "models": models,
+        }
 
     @staticmethod
     def _decode_fact(row) -> dict:
